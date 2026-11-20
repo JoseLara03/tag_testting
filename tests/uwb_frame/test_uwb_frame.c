@@ -196,7 +196,7 @@ static void test_new_constants(void)
     CHECK(UWB_FRAME_LEN_BEACON == 15 + 2 * 11);  /* 37 */
     CHECK(UWB_FRAME_LEN_JOIN   == 19);
     CHECK(UWB_FRAME_LEN_GRANT  == 24);
-    CHECK(UWB_FRAME_LEN_KEEPALIVE == 12);
+    CHECK(UWB_FRAME_LEN_KEEPALIVE == 15);
     CHECK(UWB_FRAME_LEN_RELEASE   == 10);
 }
 
@@ -253,20 +253,89 @@ static void test_join_grant(void)
 static void test_keepalive_release(void)
 {
     uint8_t buf[16];
-    int n = uwb_frame_keepalive_build(buf, sizeof(buf), 0x0007, 2, 3);
+    int n = uwb_frame_keepalive_build(buf, sizeof(buf), 0x0007, 2, 3, 3, 10, 42);
     CHECK(n == UWB_FRAME_LEN_KEEPALIVE);
     CHECK(buf[5] == 0x00 && buf[6] == 0x00);       /* dest gateway */
     CHECK(buf[7] == 0x07 && buf[8] == 0x00);       /* src 0x0007 LE */
     CHECK(buf[9] == UWB_FRAME_TYPE_KEEPALIVE);
     CHECK(uwb_frame_is_keepalive(buf, n));
-    uint16_t sa; uint8_t rt, si;
-    CHECK(uwb_frame_parse_keepalive(buf, n, &sa, &rt, &si) == 0);
-    CHECK(sa == 0x0007 && rt == 2 && si == 3);
+    uint16_t sa; uint8_t rt, si, ms, ss, aq;
+    CHECK(uwb_frame_parse_keepalive(buf, n, &sa, &rt, &si, &ms, &ss, &aq) == 0);
+    CHECK(sa == 0x0007 && rt == 2 && si == 3 && ms == 3 && ss == 10 && aq == 42);
 
     n = uwb_frame_release_build(buf, sizeof(buf), 0x0007);
     CHECK(n == UWB_FRAME_LEN_RELEASE);
     CHECK(buf[9] == UWB_FRAME_TYPE_RELEASE);
     CHECK(uwb_frame_is_release(buf, n));
+}
+
+static void test_keepalive_v6_roundtrip(void)
+{
+    uint8_t buf[16];
+    int n = uwb_frame_keepalive_build(buf, sizeof(buf), 0x0007, 2, 7, 3, 10, 42);
+    CHECK(n == 15);
+    CHECK(buf[10] == 2 && buf[11] == 7);
+    CHECK(buf[12] == 3 && buf[13] == 10 && buf[14] == 42);
+    uint16_t sa; uint8_t rt, si, ms, ss, aq;
+    CHECK(uwb_frame_parse_keepalive(buf, n, &sa, &rt, &si, &ms, &ss, &aq) == 0);
+    CHECK(sa == 7 && rt == 2 && si == 7 && ms == 3 && ss == 10 && aq == 42);
+}
+
+static void test_keepalive_rejects_12_bytes(void)
+{
+    uint8_t buf[16];
+    int n = uwb_frame_keepalive_build(buf, sizeof(buf), 0x0007, 2, 7, 3, 10, 42);
+    CHECK(n == 15);
+    CHECK(!uwb_frame_is_keepalive(buf, 12));
+}
+
+static void test_config_set_roundtrip(void)
+{
+    uint8_t buf[20];
+    struct uwb_config_set c = { 2, 20, 1, 9, 5, 0 };
+    int n = uwb_frame_config_set_build(buf, sizeof(buf), 0x0105, &c);
+    CHECK(n == 16);
+    CHECK(buf[9] == 0xEC);
+    CHECK(buf[10] == 2 && buf[11] == 20 && buf[12] == 1 && buf[13] == 9 &&
+          buf[14] == 5 && buf[15] == 0);
+    CHECK(buf[7] == 0x00 && buf[8] == 0x00);       /* src gateway */
+    CHECK(uwb_frame_is_config_set(buf, n));
+    uint16_t da; struct uwb_config_set o;
+    memset(&o, 0xAA, sizeof(o));
+    CHECK(uwb_frame_parse_config_set(buf, n, &da, &o) == 0);
+    CHECK(da == 0x0105 && o.moving_sf == 2 && o.static_sf == 20 && o.action == 1 &&
+          o.action_arg == 9 && o.act_seq == 5 && o.flags == 0);
+}
+
+static void test_config_set_rejects_bad_periods(void)
+{
+    static const uint8_t bad[3][2] = { {0, 25}, {5, 4}, {1, 26} };
+    for (int i = 0; i < 3; i++) {
+        uint8_t buf[20];
+        struct uwb_config_set c = { 1, 10, 0, 0, 1, 0 };
+        CHECK(uwb_frame_config_set_build(buf, sizeof(buf), 0x0105, &c) == 16);
+        buf[10] = bad[i][0]; buf[11] = bad[i][1];
+        uint16_t da; struct uwb_config_set o;
+        CHECK(uwb_frame_parse_config_set(buf, 16, &da, &o) == -EINVAL);
+    }
+}
+
+static void test_config_set_rejects_wrong_len(void)
+{
+    uint8_t buf[20];
+    struct uwb_config_set c = { 2, 20, 0, 0, 1, 0 };
+    CHECK(uwb_frame_config_set_build(buf, sizeof(buf), 0x0105, &c) == 16);
+    CHECK(!uwb_frame_is_config_set(buf, 15));
+    buf[16] = 0;
+    CHECK(!uwb_frame_is_config_set(buf, 17));
+}
+
+static void test_proto_ver_is_6(void)
+{
+    CHECK(UWB_PROTO_VER == 6);
+    CHECK(UWB_CFG_ACT_NONE == 0 && UWB_CFG_ACT_CANCEL == 1 && UWB_CFG_ACT_IDENTIFY == 2);
+    CHECK(UWB_CFG_SF_MAX == 25);
+    CHECK(UWB_FRAME_TYPE_CONFIG_SET == 0xEC && UWB_FRAME_LEN_CONFIG_SET == 16);
 }
 
 static void test_pos(void)
@@ -437,6 +506,12 @@ int main(void)
     test_beacon();
     test_join_grant();
     test_keepalive_release();
+    test_keepalive_v6_roundtrip();
+    test_keepalive_rejects_12_bytes();
+    test_config_set_roundtrip();
+    test_config_set_rejects_bad_periods();
+    test_config_set_rejects_wrong_len();
+    test_proto_ver_is_6();
     test_pos();
     test_alert();
     if (g_fail) { printf("%d CHECK(s) FAILED\n", g_fail); return 1; }

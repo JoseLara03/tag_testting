@@ -77,8 +77,11 @@
  * assigns airtime by seat_id identity instead, and a v3 tag would otherwise
  * have no way to notice that reinterpretation. Same flag-day consequence as
  * the 2 -> 3 bump: this firmware is deaf in SCAN against a v3 (pre-Task-4B)
- * gateway from this point on, and both firmwares must be reflashed together. */
-#define UWB_NET_PROTO_VER       5
+ * gateway from this point on, and both firmwares must be reflashed together.
+ *
+ * Bumped 5 -> 6 for the tag downlink config: KEEPALIVE is 15 bytes (applied
+ * periods + act_seq) and the gateway may answer it with CONFIG_SET (0xEC). */
+#define UWB_NET_PROTO_VER       6
 
 typedef enum { UWB_TIER_IDLE = 0, UWB_TIER_SLOW = 1, UWB_TIER_FAST = 2 } uwb_tier_t;
 #define UWB_TIER_COUNT  3

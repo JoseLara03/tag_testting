@@ -328,13 +328,17 @@ int uwb_frame_parse_grant(const uint8_t *buf, size_t len, uint8_t eui_out[8],
 /* ---- KEEPALIVE and RELEASE frame support ---- */
 
 int uwb_frame_keepalive_build(uint8_t *buf, size_t buf_len, uint16_t src_addr,
-                              uint8_t req_tier, uint8_t slot_index)
+                              uint8_t req_tier, uint8_t slot_index,
+                              uint8_t moving_sf, uint8_t static_sf, uint8_t act_seq)
 {
     int rc = write_hdr(buf, buf_len, UWB_FRAME_LEN_KEEPALIVE, UWB_ADDR_GATEWAY,
                        src_addr, UWB_FRAME_TYPE_KEEPALIVE);
     if (rc) return rc;
     buf[10] = req_tier;
     buf[11] = slot_index;
+    buf[12] = moving_sf;
+    buf[13] = static_sf;
+    buf[14] = act_seq;
     return UWB_FRAME_LEN_KEEPALIVE;
 }
 
@@ -345,12 +349,63 @@ bool uwb_frame_is_keepalive(const uint8_t *buf, size_t len)
 }
 
 int uwb_frame_parse_keepalive(const uint8_t *buf, size_t len, uint16_t *src_addr,
-                              uint8_t *req_tier, uint8_t *slot_index)
+                              uint8_t *req_tier, uint8_t *slot_index,
+                              uint8_t *moving_sf, uint8_t *static_sf, uint8_t *act_seq)
 {
     if (!uwb_frame_is_keepalive(buf, len)) return -EINVAL;
     if (src_addr)   *src_addr = uwb_frame_get_src_addr(buf);
     if (req_tier)   *req_tier = buf[10];
     if (slot_index) *slot_index = buf[11];
+    if (moving_sf)  *moving_sf = buf[12];
+    if (static_sf)  *static_sf = buf[13];
+    if (act_seq)    *act_seq = buf[14];
+    return 0;
+}
+
+/* ---- CONFIG_SET frame support ---- */
+
+static bool cfg_periods_ok(uint8_t m, uint8_t s)
+{
+    return m >= 1 && m <= s && s <= UWB_CFG_SF_MAX;
+}
+
+int uwb_frame_config_set_build(uint8_t *buf, size_t buf_len, uint16_t dest_addr,
+                               const struct uwb_config_set *c)
+{
+    if (!c) return -EINVAL;
+    int rc = write_hdr(buf, buf_len, UWB_FRAME_LEN_CONFIG_SET, dest_addr,
+                       UWB_ADDR_GATEWAY, UWB_FRAME_TYPE_CONFIG_SET);
+    if (rc) return rc;
+    buf[10] = c->moving_sf;
+    buf[11] = c->static_sf;
+    buf[12] = c->action;
+    buf[13] = c->action_arg;
+    buf[14] = c->act_seq;
+    buf[15] = c->flags;
+    return UWB_FRAME_LEN_CONFIG_SET;
+}
+
+bool uwb_frame_is_config_set(const uint8_t *buf, size_t len)
+{
+    return len == UWB_FRAME_LEN_CONFIG_SET && uwb_frame_is_valid(buf, len) &&
+           buf[OFF_TYPE] == UWB_FRAME_TYPE_CONFIG_SET;
+}
+
+int uwb_frame_parse_config_set(const uint8_t *buf, size_t len, uint16_t *dest_addr,
+                               struct uwb_config_set *out)
+{
+    if (!uwb_frame_is_config_set(buf, len)) return -EINVAL;
+    if (uwb_frame_get_src_addr(buf) != UWB_ADDR_GATEWAY) return -EINVAL;
+    if (!cfg_periods_ok(buf[10], buf[11])) return -EINVAL;
+    if (dest_addr) *dest_addr = get_u16(&buf[5]);
+    if (out) {
+        out->moving_sf  = buf[10];
+        out->static_sf  = buf[11];
+        out->action     = buf[12];
+        out->action_arg = buf[13];
+        out->act_seq    = buf[14];
+        out->flags      = buf[15];
+    }
     return 0;
 }
 
