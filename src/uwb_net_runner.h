@@ -48,6 +48,10 @@ bool uwb_net_runner_sched_get(uint32_t *period_q16, uint32_t *window_ms,
 /* `pwr schedrst` -- zero the ok/miss counters, leaving the estimate alone. */
 void uwb_net_runner_sched_reset_stats(void);
 
+/* `pwr dl` -- downlink counters: CONFIG_SETs applied, windows skipped because
+ * they would not fit before the BLINK, and CONFIG_SETs rejected as invalid. */
+void uwb_net_runner_dl_get(uint32_t *rx, uint32_t *skip, uint32_t *bad);
+
 /* `pwr scan` -- coverage-probe ladder rung and the interval it implies. */
 void uwb_net_runner_scan_get(uint8_t *rung, uint32_t *next_ms);
 

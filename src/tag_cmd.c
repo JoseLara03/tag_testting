@@ -296,6 +296,16 @@ static void tag_cmd_on_rx(const uint8_t *data, uint16_t len)
 				arg++;
 			}
 			cmd_tier(arg);
+		} else if (strcmp(buf, "pwr dl") == 0) {
+			uint32_t rx = 0, skip = 0, bad = 0;
+			char msg[32];
+
+			uwb_net_runner_dl_get(&rx, &skip, &bad);
+			snprintf(msg, sizeof(msg), "DL rx %u sk %u bd %u\n",
+				 (unsigned)(rx > 9999u ? 9999u : rx),
+				 (unsigned)(skip > 9999u ? 9999u : skip),
+				 (unsigned)(bad > 9999u ? 9999u : bad));
+			ble_log_send(msg);
 		} else if (strcmp(buf, "pwr sched") == 0) {
 			uint32_t pq = 0, win = 0, skip = 0, miss = 0, ok = 0, mc = 0;
 
