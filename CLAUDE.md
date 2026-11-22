@@ -86,10 +86,13 @@ branch `feat/tag-downlink`). **Nothing was flashed; nothing ran on air.**
 
 **Deferred minors:** the KEEPALIVE TX time used for the window budget is idealised, not measured (>3 ms slack); the
 first BLINK after an identify can be late by up to one BLINK period; `UWB_EV_CONFIG` has no test outside RANGING; the
-shell can still set SLOW tier parameters (a dead row now); untested mutants (window boundary 6000/12000 us, repeated
-CANCEL with the same `act_seq`, `act_seq` stored with action NONE, action skipped on invalid periods). The
-implementer copied `drivers/lis2hh12-pid` files into the working tree (empty submodule, untracked, not committed) and
-left a build directory `C:\tb`: clean both.
+shell can still set SLOW tier parameters (a dead row now); untested mutants (repeated
+CANCEL with the same `act_seq`, `act_seq` stored with action NONE, action skipped on invalid periods; the window
+boundary 6000/12000 us is pinned since the final review).
+
+Final-review fixes (2026-11-22, gateway side): the gateway now sends CONFIG_SET only in BLINK cells (the only cell this
+tag listens in), clears a latched failure when the tag reports a different applied pair than on its previous KEEPALIVE
+(for example after a reboot back to 1/25), and counts unsent CONFIG_SETs (`tx_fail` in `blink stats`). No tag code change.
 
 ## TDoA migration (Phase 2/3): measurement chain works, network capacity does not yet
 

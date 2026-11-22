@@ -91,6 +91,12 @@ static void test_window_does_not_fit_slot3(void)
     CHECK(!uwb_dl_window_fits(9000u, 12000u));
 }
 
+static void test_window_exact_boundary(void)
+{
+    CHECK(uwb_dl_window_fits(6000u, 12000u));
+    CHECK(!uwb_dl_window_fits(6001u, 12000u));
+}
+
 int main(void)
 {
     test_init_defaults();
@@ -102,6 +108,7 @@ int main(void)
     test_listen_skip_by_state();
     test_window_fits_seat0_slot1();
     test_window_does_not_fit_slot3();
+    test_window_exact_boundary();
     if (g_fail) { printf("uwb_dl: %d FAILED\n", g_fail); return 1; }
     printf("uwb_dl: ALL TESTS PASSED\n");
     return 0;
