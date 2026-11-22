@@ -120,7 +120,7 @@ gcc is **not on PATH**; use WinLibs gcc (not clang), full path — see the heade
 ```bash
 GCC="/c/Users/.../WinLibs.../mingw64/bin/gcc.exe"     # see plan/*.md for the full path
 # run one test (the general shape):
-"$GCC" -Wall -Wextra -Werror -std=c99 -Isrc -o /tmp/t.exe tests/uwb_net/test_uwb_net.c src/uwb_net.c && /tmp/t.exe
+"$GCC" -Wall -Wextra -Werror -std=c99 -Isrc -o /tmp/t.exe tests/uwb_net/test_uwb_net.c src/uwb_net.c src/uwb_dl.c && /tmp/t.exe
 ```
 
 Tests that use `<math.h>` need `-lm` as well.
@@ -129,7 +129,7 @@ Per-test source sets (the second argument list varies):
 
 | Test | Sources under test |
 |---|---|
-| `tests/uwb_net/` | `src/uwb_net.c` |
+| `tests/uwb_net/` | `src/uwb_net.c src/uwb_dl.c` |
 | `tests/uwb_frame/` | `src/uwb_frame_802_15_4z.c` |
 | `tests/cal_math/` | `src/cal_math.c` |
 | `tests/pos_residual/` | `src/pos_residual.c` (`-lm`) |

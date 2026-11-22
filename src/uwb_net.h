@@ -4,6 +4,7 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include <stddef.h>
+#include "uwb_dl.h"
 
 /* Lifecycle/config constants (contract v2). */
 /* Lease length, superframes. Raised 50 -> 75 on 2026-08-25 to match the
@@ -229,8 +230,9 @@ void uwb_net_reset_tier_params(void);
 /* Tier hysteresis (design §6.2). The LIS2HH12's own ACT_DUR gives a ~5 s
  * inactivity window, but the *activity* edge is immediate, so without this a
  * person shifting in a chair flaps the tag into FAST and back. */
-#define UWB_TIER_HOLD_FAST_MS  30000u
-#define UWB_TIER_HOLD_SLOW_MS  60000u
+/* Two states, not three tiers (spec §3): MOVING = UWB_TIER_FAST, STATIC =
+ * UWB_TIER_IDLE; UWB_TIER_SLOW is never emitted. Still for this long -> STATIC. */
+#define UWB_STATIC_HOLD_MS  30000u
 typedef enum { UWB_ST_SCAN = 0, UWB_ST_JOINING, UWB_ST_DISCOVER, UWB_ST_RANGING } uwb_net_state_t;
 
 typedef enum {
@@ -240,7 +242,8 @@ typedef enum {
     UWB_EV_GRANT_MISS,   /* CAP window elapsed, no grant */
     UWB_EV_DISCOVERED,   /* discovery sweep completed */
     UWB_EV_SWEPT,        /* a ranging sweep completed */
-    UWB_EV_MOTION        /* motion module reports a tier request */
+    UWB_EV_MOTION,       /* motion module reports a tier request */
+    UWB_EV_CONFIG        /* a valid CONFIG_SET for us was received (confirms the lease) */
 } uwb_ev_kind_t;
 
 struct uwb_net_event {
@@ -359,6 +362,9 @@ struct uwb_net_ctx {
     uwb_tier_t filt_tier;
     uint32_t  last_active_ms;   /* last activity edge */
     uint32_t  tier_since_ms;    /* when filt_tier was entered */
+    /* Downlink config (RAM only). Set by uwb_net_init(), kept across SCAN /
+     * re-JOIN: it is the gateway-provisioned period, not seat state. */
+    struct uwb_dl dl;
 };
 
 void     uwb_net_init(struct uwb_net_ctx *c, const uint8_t eui[8]);
@@ -366,10 +372,10 @@ uint32_t uwb_net_handle(struct uwb_net_ctx *c, const struct uwb_net_event *ev);
 
 /* Motion state -> the tier the runner should actually use. Call once per
  * superframe with the raw INT1-derived motion state and a monotonic ms clock;
- * `moving` true is an activity edge and always returns FAST immediately. The
- * demotions are held: FAST -> SLOW only once UWB_TIER_HOLD_FAST_MS has passed
- * since the last activity edge, and SLOW -> IDLE only after a further
- * UWB_TIER_HOLD_SLOW_MS of continued stillness. Wrap-safe in now_ms. */
+ * `moving` true is an activity edge and always returns FAST (MOVING)
+ * immediately. The demotion is held: FAST -> IDLE (STATIC) only once
+ * UWB_STATIC_HOLD_MS has passed since the last activity edge. Never returns
+ * SLOW. Wrap-safe in now_ms. */
 uwb_tier_t uwb_net_tier_filter(struct uwb_net_ctx *c, bool moving, uint32_t now_ms);
 
 #endif /* UWB_NET_H */
