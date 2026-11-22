@@ -44,6 +44,53 @@ with `git stash apply <tag>`). The other feature branches were already contained
 in `tdoa` and were deleted. Older mentions of `master` or
 `feat/rtls-scale-tdoa` below mean history that now lives in `tdoa`.
 
+## 2026-11-20: tag downlink, phase 3 (proto 6) -- host-tested, image build-verified, NOT run on hardware
+
+**Branch `feat/tag-downlink`** (cut from `tdoa`). Gateway/edge side, spec and plan live in the ANCLA_ESP32S3 repo
+(`docs/superpowers/specs/2026-11-20-tag-downlink-config-design.md`, `docs/superpowers/plans/2026-11-20-tag-downlink.md`,
+branch `feat/tag-downlink`). **Nothing was flashed; nothing ran on air.**
+
+- **Proto 6** (`UWB_NET_PROTO_VER` 6; `src/uwb_frame_802_15_4z.{c,h}` and `tests/uwb_frame/` byte-identical to the
+  gateway's copies, checked with `cmp`). KEEPALIVE is 15 B and reports the config the tag applied (`moving_sf`,
+  `static_sf`, `act_seq`); `CONFIG_SET` `0xEC` (16 B, from 0x0000) carries the periods and an action. There is no
+  CONFIG_ACK: the next KEEPALIVE is the ack; `0xED` stays reserved.
+- **Two states, MOVING / STATIC** (`UWB_TIER_FAST` / `UWB_TIER_IDLE`), `UWB_STATIC_HOLD_MS` 30000 after the last
+  activity edge, replace the three-tier hysteresis (SLOW is never emitted). Boot periods `moving_sf` 1, `static_sf`
+  25, `act_seq` 0; valid `1 <= moving_sf <= static_sf <= 25`.
+- **`src/uwb_dl.{c,h}`** (host-tested in `tests/uwb_dl/`, linked into `tests/uwb_net/`): applies a CONFIG_SET (periods
+  validated, `act_seq` dedupe), the cancel epoch rule (a CANCEL whose epoch is not the tag's current alert epoch does
+  nothing), identify (blue LED at 4 Hz for `UWB_IDENTIFY_MS` 30 s, HELP keeps priority), the RX-window budget
+  (`UWB_DL_WINDOW_US` 4000 us from the start of the KEEPALIVE TX; `uwb_dl_window_fits`) and the listen-skip decision
+  (`uwb_dl_listen_skip(d, bool moving)`, no header cycle with `uwb_net.h`).
+- **Runner** (`uwb_net_runner.c`): after the KEEPALIVE the tag opens a 4 ms RX window for the `CONFIG_SET`, only in
+  BLINK cells and with the KEEPALIVE in mini-slot 0 or 1 (it must fit before the BLINK slot). `UWB_EV_CONFIG` (a valid
+  CONFIG_SET for us) confirms the lease like a GRANT and resets `blink_ka_cycles`. `pwr dl` prints the counters
+  (`DL rx / sk / bd`: CONFIG_SETs received, windows skipped, bad frames), reported over the BLE log.
+- **Build (NCS v3.2.4, prod image, build dir outside the repo):** FLASH 196296 B, RAM 37316 B. Host suites run
+  2026-11-22 with MinGW gcc (`-I../ANCLA_tagdl/tests/ccp_frame/shim` for the errno gap): all 20 listed in § Host Tests
+  build and pass except `uwb_radio_owner` (MinGW has no `pthread.h`; unrelated), plus `blink_frame`. No C file in the
+  tag has changed since the build (`5f21ea8`).
+- **Flag day.** No proto 5/6 coexistence: the 5 tags are reflashed by USB together with the gateway. BLE OTA for
+  tags is future work.
+
+**Bench checklist (spec §7), ALL `NO EJECUTADO`:**
+1. `tag_rate` 1/10: a still tag blinks every 2 s after its next KEEPALIVE (<= 10 s); `applied:"tag"` at the edge.
+2. A tag that moves then stops: BLINK at `moving_sf` while moving, at `static_sf` 30 s later.
+3. `identify`: blue LED 30 s, no HELP on the platform.
+4. HELP at the tag, `tag_alert cancel`: CANCEL on air, alert closed; a cancel with an old epoch after a new HELP does
+   NOT switch it off.
+5. Tag on seat 0 with its KEEPALIVE in mini-slot 1: its BLINK is not lost in the KEEPALIVE superframe.
+6. 128 changes at once with the cell loaded: beacon at 200 ms, CCP `dropped:0`, no tag loses its seat, all confirm.
+7. Forced re-JOIN of the BLINK cell: no `CONFIG_SET` on air after the JOIN of an already configured tag.
+8. Gateway restarted: tags return to their periods without intervention.
+
+**Deferred minors:** the KEEPALIVE TX time used for the window budget is idealised, not measured (>3 ms slack); the
+first BLINK after an identify can be late by up to one BLINK period; `UWB_EV_CONFIG` has no test outside RANGING; the
+shell can still set SLOW tier parameters (a dead row now); untested mutants (window boundary 6000/12000 us, repeated
+CANCEL with the same `act_seq`, `act_seq` stored with action NONE, action skipped on invalid periods). The
+implementer copied `drivers/lis2hh12-pid` files into the working tree (empty submodule, untracked, not committed) and
+left a build directory `C:\tb`: clean both.
+
 ## TDoA migration (Phase 2/3): measurement chain works, network capacity does not yet
 
 The project is migrating the whole fleet from TWR (each tag ranges four
@@ -313,7 +360,7 @@ The RGB LED is **dark in normal operation**; it lights only for the button reado
   - **The runner's sleep is interruptible; the CFP slot wait is not.** `uwb_radio_sleep_until()` waits on a `k_sem` and returns `true` if cut short by `uwb_net_runner_wake()` (called from `uwb_set_moving()` and from `tag_alert_raise()`/`_cancel()`). Without it a motion edge or a HELP press would wait out a whole skip — 60 s at IDLE, which for an emergency button is a defect, not a latency figure. A cut-short sleep abandons the skip and forces one full-window re-sync (`force_full_window`, sticky so a give that lands mid-exchange is not lost when the semaphore is drained at the top of the loop). **`uwb_radio_sleep_until_strict()` is used for the CFP slot start and must stay non-interruptible** — waking early there transmits outside the tag's TDMA slot, which is exactly the inter-tag collision `T_SLOT_MS` was sized to prevent.
   - **Out of coverage (`UWB_ST_SCAN`) now sleeps.** `UWB_ACT_SLEEP` is emitted from `SCAN`, where it means "sleep until the next scheduled probe" rather than "until the next superframe"; the interval comes from `scan_backoff_core` (10 s → 30 s → 2 min → 5 min → 15 min → 30 min). A probe is a full superframe (202 ms × 66 mA = 3.7 µAh), so a fixed 5-minute probe would spend 18 % of the whole budget asking "am I home yet?" — hence the deep back-off, and hence motion-gating it: **any activity edge resets to rung 0**, because a tag leaving or entering a building is always in motion. An active HELP pins rung 0. At rung ≥ 2 discovery is suppressed (`run_discovery()` would broadcast and hold a 15 ms window open for anchors that have been absent for two minutes). The ladder sleep is skipped while the radio is not actually asleep, so the first probe after boot — and every probe under `pwr sleep off` — happens immediately.
   - **Re-discovery is wall-clock, not participation-counted.** `REDISCOVER_INTERVAL_MS` (60 s) replaced `REDISCOVER_INTERVAL_SF` (10): counted in participations it would become ~10 minutes at the IDLE tier, staling the anchor pool exactly where the tag moves least.
-  - **Tier hysteresis** (`uwb_net_tier_filter()`): promotion to FAST is immediate; FAST → SLOW only `UWB_TIER_HOLD_FAST_MS` (30 s) after the last activity edge, SLOW → IDLE after a further `UWB_TIER_HOLD_SLOW_MS` (60 s) of stillness. Without it a person shifting in a chair flaps the tag into FAST. Called every superframe, not only on an edge — the SLOW → IDLE demotion is a timeout.
+  - **State hysteresis** (`uwb_net_tier_filter()`; two states since 2026-11-20, history: it used to be three tiers, FAST → SLOW after `UWB_TIER_HOLD_FAST_MS` 30 s and SLOW → IDLE after a further `UWB_TIER_HOLD_SLOW_MS` 60 s, both constants now removed): promotion to MOVING (`UWB_TIER_FAST`) is immediate; MOVING → STATIC (`UWB_TIER_IDLE`) only `UWB_STATIC_HOLD_MS` (30 s) after the last activity edge; `UWB_TIER_SLOW` is never emitted. Without it a person shifting in a chair flaps the tag into MOVING. Called every superframe, not only on an edge — the demotion is a timeout. The periods of the two states come from the gateway (`CONFIG_SET`), see the 2026-11-20 section.
   - **Diagnostics:** `pwr sched` / `pwr schedrst`, `pwr scan`, `pwr tier`. `pwr rx` remains the primary way to confirm the RX-on duty cycle actually fell.
   - **If ranging breaks after this change set, revert in THIS order — highest suspicion first.** None of it has been run on hardware, and this firmware has a history of inert-looking changes killing DW3000 RX (see the reverted `dwt_isr()` thread-context work under the `dwt_isr()` entry). Bisect by symptom, not by commit order:
     1. **`CONFIG_PM_DEVICE_RUNTIME=y` (`prj.conf`) + `zephyr,pm-device-runtime-auto` on `&spi3`/`&i2c0` (board DTS).** The riskiest change by a wide margin and the cheapest to undo — four lines. The reasoning that `&spi1` is untouched is that `pm_device_runtime_get()` is a no-op on a device without runtime PM enabled; that is believed, not verified. **Symptom: `P:` stops, or ranging works but `n` collapses. Revert this first, before analysing anything else.**
