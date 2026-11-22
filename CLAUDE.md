@@ -139,6 +139,7 @@ Per-test source sets (the second argument list varies):
 | `tests/beacon_track/` | `src/beacon_track_core.c` |
 | `tests/beacon_sched/` | `src/beacon_sched_core.c` |
 | `tests/scan_backoff/` | `src/scan_backoff_core.c` |
+| `tests/uwb_dl/` | `src/uwb_dl.c` |
 | `tests/batt_curve/` | `src/batt_curve.c` |
 | `tests/batt_window/` | `src/batt_window.c` |
 | `tests/tag_ui_color/` | `src/tag_ui_color.c` |
@@ -197,6 +198,7 @@ src/
   beacon_track_core.c/h — Pure EMA beacon-period predictor + ACQUIRING/TRACKING FSM for the narrow RX window; host-testable
   beacon_sched_core.c/h — Pure long-baseline (Q16.16, no float) beacon-period estimator + wake planner + miss ladder for superframe skipping; host-tested
   scan_backoff_core.c/h — Pure out-of-coverage probe ladder (10 s → 30 min, motion-reset, alert-pinned); host-tested
+  uwb_dl.c/h            — Pure tag downlink state: CONFIG_SET apply (periods per state, identify/cancel once by act_seq), RX-window budget; host-tested
   uwb_radio_owner.c/h   — Explicit DW3000 handover between the runner and the calibration thread (see Key Patterns)
   tag_cmd.c/h           — BLE NUS command dispatcher: `pwr ...` power commands, cal-image-only `cal listen`/`cal probe`/other `cal ...`, else forwards to cal_on_rx (`cal status` only)
   phy_config.c/h        — PHY constants + dwt_config for CONFIG_OPTION_07; TX_ANT_DLY/RX_ANT_DLY seed (16371)
