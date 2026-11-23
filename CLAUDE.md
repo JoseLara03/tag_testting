@@ -73,6 +73,9 @@ branch `feat/tag-downlink`). **Nothing was flashed; nothing ran on air.**
 - **Flag day.** No proto 5/6 coexistence: the 5 tags are reflashed by USB together with the gateway. BLE OTA for
   tags is future work.
 
+**Full bench checklist per project (gateway, anchors, tag T1-T9, edge), with commands and pass criteria:
+`ANCLA_ESP32S3/docs/tag-downlink-checklist.md`. This branch merges to `tdoa` only after it passes on hardware.**
+
 **Bench checklist (spec §7), ALL `NO EJECUTADO`:**
 1. `tag_rate` 1/10: a still tag blinks every 2 s after its next KEEPALIVE (<= 10 s); `applied:"tag"` at the edge.
 2. A tag that moves then stops: BLINK at `moving_sf` while moving, at `static_sf` 30 s later.
