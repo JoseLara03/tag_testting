@@ -76,7 +76,10 @@
  * applied moving/static periods and its last applied act_seq) and the gateway
  * answers it with a new CONFIG_SET (0xEC, 16 bytes). A proto-5 tag's 12-byte
  * KEEPALIVE is rejected by a proto-6 gateway and vice versa: flag day again. */
-#define UWB_PROTO_VER     6
+/* Bumped 6 -> 7 for the multi-hop TWR MAC (spec 2026-12-17-twr-multihop-mac-design.md):
+ * ABCN beacon 0xF1, downlink elements, RESP7/POS7 and the aggregated uplink live in
+ * src/twr_frame.{c,h}. Flag day again. */
+#define UWB_PROTO_VER     7
 #define UWB_FRAME_N_CFP   11        /* ranging slots per superframe */
 #define UWB_FRAME_N_CAP   4         /* CAP Aloha mini-slots (v1) */
 

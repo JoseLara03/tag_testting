@@ -243,6 +243,7 @@ src/
   pos_ekf.c/h           — Pure tightly-coupled EKF over raw ranges [x,y,vx,vy]; sequential scalar updates (no matrix inverse), ZUPT + motion-scheduled process noise, per-range innovation gating; host-tested
   pos_cfg.c/h           — Anchor/tag height (the `dz` for the 3D range model), NVS id 4, `pos z` NUS command
   blink_frame.c/h       — TDoA BLINK wire format, function code 0xF0; byte-identical copy of ANCLA_ESP32S3's src/blink_frame.c — that repo owns it, not this one; host-tested
+  twr_frame.c/h         — proto 7 TWR multi-hop wire codec (ABCN 0xF1, uplink 0xF2, POS7 0xF3, RESP7 0xF4); byte-identical copy of ANCLA_ESP32S3's src/twr_frame.c — that repo owns it; host-tested in tests/twr_frame/ (needs the anchor's tests/ccp_frame/shim on MinGW for the missing errno codes)
   blink_cfg.c/h         — Persists TDoA transmit mode (NVS id 5), `blink on|off` NUS command; default off (TWR)
   cal.c/h               — Calibration read-only surface (both images): NVS load, cal_is_valid/cal_get_ant_dly, `cal status` only
   cal_math.c/h          — Calibration math: outlier rejection (median/MAD), delay correction; shared, host-tested

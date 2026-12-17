@@ -330,9 +330,9 @@ static void test_config_set_rejects_wrong_len(void)
     CHECK(!uwb_frame_is_config_set(buf, 17));
 }
 
-static void test_proto_ver_is_6(void)
+static void test_proto_ver_is_7(void)
 {
-    CHECK(UWB_PROTO_VER == 6);
+    CHECK(UWB_PROTO_VER == 7);
     CHECK(UWB_CFG_ACT_NONE == 0 && UWB_CFG_ACT_CANCEL == 1 && UWB_CFG_ACT_IDENTIFY == 2);
     CHECK(UWB_CFG_SF_MAX == 25);
     CHECK(UWB_FRAME_TYPE_CONFIG_SET == 0xEC && UWB_FRAME_LEN_CONFIG_SET == 16);
@@ -511,7 +511,7 @@ int main(void)
     test_config_set_roundtrip();
     test_config_set_rejects_bad_periods();
     test_config_set_rejects_wrong_len();
-    test_proto_ver_is_6();
+    test_proto_ver_is_7();
     test_pos();
     test_alert();
     if (g_fail) { printf("%d CHECK(s) FAILED\n", g_fail); return 1; }
