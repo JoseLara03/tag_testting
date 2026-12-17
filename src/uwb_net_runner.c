@@ -27,6 +27,8 @@
 #include "scan_backoff_core.h"
 #include "tag_alert.h"
 #include "blink_cfg.h"
+#include "uwb_dl.h"
+#include "tag_ui.h"
 #include <zephyr/kernel.h>
 #include <zephyr/random/random.h>
 #include <string.h>
@@ -126,6 +128,22 @@ static inline uint8_t blink_slot_for_seat(uint8_t seat_id)
     return seat_id;
 }
 
+/* ---- Downlink window (tag downlink config, spec §3/§5.4) -------------------
+ * After a KEEPALIVE in a BLINK cell the tag listens up to UWB_DL_WINDOW_US from
+ * the START of its KEEPALIVE TX for a CONFIG_SET. ka/blink times below are both
+ * measured from the beacon RX, with the SAME constants the BLINK arm uses:
+ *   ka_tx_us    = (T_BEACON_MS + T_GUARD_MS + mslot * T_MINISLOT_MS) * 1000
+ *   blink_tx_us = ((fixed_offset_ms * 975 + seat * BLINK_SLOT_PITCH_UUS) * 1026)/1000
+ * (975 UUS per ms; 1 UUS = 1.0256 us, 1026/1000 rounds up). In a BLINK cell
+ * mslot is 0 or 1, so ka_tx_us <= 5000 and blink_tx_us >= 12000 + seat*1.4 ms,
+ * i.e. the window always fits; uwb_dl_window_fits() stays the guard. */
+#define US_PER_MS_X1000_UUS   1026u   /* us per 1000 UUS, rounded up */
+
+/* Counters for the `pwr dl` command; written by the runner only. */
+static volatile uint32_t dl_rx_cnt, dl_skip_cnt, dl_bad_cnt;
+/* Cycle counter at the start of the last uwb_radio_tx_cap() TX. */
+static volatile uint32_t last_tx_cyc;
+
 /* Settle time between consecutive anchor polls in a sweep. */
 #define INTER_ANCHOR_DELAY_US        10U
 
@@ -194,8 +212,9 @@ static volatile uwb_tier_t  pending_tier;
 static volatile bool        tier_pending;
 
 /* Raw motion state from the LIS2HH12 INT1 handler. Kept raw rather than
- * pre-mapped to a tier because uwb_net_tier_filter() owns the hysteresis, and
- * it needs the edge, not the conclusion. */
+ * pre-mapped to a tier because uwb_net_tier_filter() owns the state change
+ * (two states, MOVING/STATIC, with a static-hold timer), and it needs the
+ * edge, not the conclusion. */
 static volatile bool        motion_moving;
 static volatile bool        motion_edge;
 
@@ -433,6 +452,7 @@ int uwb_radio_tx_cap(const uint8_t *buf, size_t len, uint8_t minislot)
     dwt_writetxdata((uint16_t)len, (uint8_t *)(uintptr_t)buf, 0);
     dwt_writetxfctrl((uint16_t)(len + 2U), 0, 0);   /* +2 for FCS */
     dwt_setinterrupt(DWT_INT_TXFRS_BIT_MASK, 0, DWT_ENABLE_INT_ONLY);
+    last_tx_cyc = k_cycle_get_32();
     dwt_starttx(DWT_START_TX_IMMEDIATE | DWT_RESPONSE_EXPECTED);
 
     irq_evt_t evt = wait_event(K_MSEC(50));
@@ -793,7 +813,12 @@ static void runner_fn(void *p1, void *p2, void *p3)
             /* Locked. Hand the prediction to the long-baseline scheduler,
              * which may skip whole superframes; beacon_track's single-
              * superframe plan is only used until that reference exists. */
-            beacon_sched_plan(&sched, tp.listen_skip,
+            /* In a BLINK cell the cadence is the gateway-configured period of
+             * the current state (MOVING = FAST); TWR keeps the tier table. */
+            uint16_t lskip = ctx.blink_mode
+                ? uwb_dl_listen_skip(&ctx.dl, ctx.tier == UWB_TIER_FAST)
+                : tp.listen_skip;
+            beacon_sched_plan(&sched, lskip,
                               &bt_arm_ms, &bt_window_ms, &eff_skip);
         }
 
@@ -1016,10 +1041,82 @@ static void runner_fn(void *p1, void *p2, void *p3)
                                                  /* SEAT id: a stable identity
                                                   * for the gateway to check,
                                                   * not this superframe's slot. */
-                                                 ctx.seat_id);
+                                                 ctx.seat_id,
+                                                 ctx.dl.moving_sf,
+                                                 ctx.dl.static_sf,
+                                                 ctx.dl.act_seq);
             if (klen > 0) {
-                uint8_t mslot = (uint8_t)(sys_rand32_get() % N_CAP);
-                uwb_radio_tx_cap(ka_buf, (size_t)klen, mslot);
+                /* BLINK cell: mini-slot 0 or 1 only, so the CONFIG_SET window
+                 * ends before the tag's own BLINK (spec §3). */
+                uint8_t mslot = (uint8_t)(sys_rand32_get() %
+                                          (ctx.blink_mode ? 2u : (uint32_t)N_CAP));
+                int txr = uwb_radio_tx_cap(ka_buf, (size_t)klen, mslot);
+
+                if (txr == 0 && ctx.blink_mode) {
+                    uint32_t ka_tx_us = ((uint32_t)T_BEACON_MS + T_GUARD_MS
+                                         + (uint32_t)mslot * T_MINISLOT_MS) * 1000u;
+                    uint32_t fixed_ms = T_BEACON_MS + T_GUARD_MS
+                        + (uint32_t)N_CAP * T_MINISLOT_MS + T_GUARD_MS;
+                    uint32_t blink_uus = MS_TO_UUS(fixed_ms)
+                        + (uint32_t)blink_slot_for_seat(ctx.seat_id)
+                          * BLINK_SLOT_PITCH_UUS;
+                    uint32_t blink_tx_us =
+                        (blink_uus * US_PER_MS_X1000_UUS) / 1000u;
+
+                    if (!uwb_dl_window_fits(ka_tx_us, blink_tx_us)) {
+                        dl_skip_cnt++;
+                    } else {
+                        /* Window ends UWB_DL_WINDOW_US after the START of the
+                         * KEEPALIVE TX; rx_beacon() takes whole ms and each
+                         * re-arm gets whatever is left (rounded up, covered by
+                         * the 2 ms arm margin). */
+                        for (;;) {
+                            uint32_t el_us = k_cyc_to_us_floor32(
+                                k_cycle_get_32() - last_tx_cyc);
+                            if (el_us >= UWB_DL_WINDOW_US) {
+                                break;
+                            }
+                            uint32_t to_ms =
+                                (UWB_DL_WINDOW_US - el_us + 999u) / 1000u;
+                            uint8_t dl_buf[UWB_FRAME_MAX_LEN];
+                            int dlen = uwb_radio_rx_beacon(dl_buf, sizeof(dl_buf),
+                                                           to_ms);
+                            if (dlen < 0) {
+                                continue;   /* timeout/error: loop re-checks time */
+                            }
+                            if (dlen != UWB_FRAME_LEN_CONFIG_SET ||
+                                !uwb_frame_is_config_set(dl_buf, (size_t)dlen)) {
+                                continue;   /* cross-traffic */
+                            }
+                            uint16_t cdest = 0;
+                            struct uwb_config_set cs;
+                            if (uwb_frame_parse_config_set(dl_buf, (size_t)dlen,
+                                                           &cdest, &cs) != 0) {
+                                dl_bad_cnt++;
+                                continue;
+                            }
+                            if (cdest != ctx.short_addr) {
+                                continue;   /* for another tag */
+                            }
+                            int eff = uwb_dl_apply(&ctx.dl, &cs,
+                                                   tag_alert_active(),
+                                                   tag_alert_epoch());
+                            if (eff < 0) {
+                                dl_bad_cnt++;
+                                continue;
+                            }
+                            dl_rx_cnt++;
+                            if (eff == UWB_DL_EFF_CANCEL) {
+                                tag_alert_cancel();
+                            } else if (eff == UWB_DL_EFF_IDENTIFY) {
+                                tag_ui_identify(UWB_IDENTIFY_MS);
+                            }
+                            struct uwb_net_event cev = { .kind = UWB_EV_CONFIG };
+                            uwb_net_handle(&ctx, &cev);
+                            break;
+                        }
+                    }
+                }
             }
         }
 
@@ -1376,4 +1473,11 @@ void uwb_net_runner_start(const uint8_t eui[8])
                     RUNNER_PRIO, 0, K_NO_WAIT);
     /* Named so a fatal error can say which thread died -- see `fault`. */
     k_thread_name_set(&runner_tid, "runner");
+}
+
+void uwb_net_runner_dl_get(uint32_t *rx, uint32_t *skip, uint32_t *bad)
+{
+    if (rx)   { *rx   = dl_rx_cnt; }
+    if (skip) { *skip = dl_skip_cnt; }
+    if (bad)  { *bad  = dl_bad_cnt; }
 }

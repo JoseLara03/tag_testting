@@ -39,6 +39,7 @@ target_sources(app PRIVATE
     src/beacon_track_core.c
     src/beacon_sched_core.c
     src/scan_backoff_core.c
+    src/uwb_dl.c
     src/wdt.c
     drivers/lis2hh12-pid/lis2hh12_reg.c
     platform/port.c

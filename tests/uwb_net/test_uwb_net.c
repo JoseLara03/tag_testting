@@ -62,55 +62,46 @@ static void test_tier_params(void)
     CHECK(p.range_every == 1u);
 }
 
-/* Design §6.2: promotion is immediate, both demotions are held. */
-static void test_tier_filter(void)
+/* Two states (spec §3): moving -> FAST at once, still for UWB_STATIC_HOLD_MS
+ * -> IDLE. SLOW is never emitted. */
+static void test_filter_two_states(void)
 {
     struct uwb_net_ctx c;
     uwb_net_init(&c, EUI);
 
-    /* Activity edge -> FAST at once. */
     CHECK(uwb_net_tier_filter(&c, true, 1000u) == UWB_TIER_FAST);
-
-    /* Still, but inside the FAST hold: stays FAST right up to the boundary. */
-    CHECK(uwb_net_tier_filter(&c, false, 1000u + UWB_TIER_HOLD_FAST_MS - 1u)
+    CHECK(uwb_net_tier_filter(&c, false, 1000u + UWB_STATIC_HOLD_MS - 1u)
           == UWB_TIER_FAST);
-    /* Exactly at the boundary the demotion fires. */
-    CHECK(uwb_net_tier_filter(&c, false, 1000u + UWB_TIER_HOLD_FAST_MS)
-          == UWB_TIER_SLOW);
-
-    uint32_t t_slow = 1000u + UWB_TIER_HOLD_FAST_MS;
-
-    /* SLOW -> IDLE only after a further hold of continued stillness. */
-    CHECK(uwb_net_tier_filter(&c, false, t_slow + UWB_TIER_HOLD_SLOW_MS - 1u)
-          == UWB_TIER_SLOW);
-    CHECK(uwb_net_tier_filter(&c, false, t_slow + UWB_TIER_HOLD_SLOW_MS)
+    CHECK(uwb_net_tier_filter(&c, false, 1000u + UWB_STATIC_HOLD_MS)
           == UWB_TIER_IDLE);
+    /* Stays IDLE however long it stays still: never SLOW. */
+    for (uint32_t t = 1000u + UWB_STATIC_HOLD_MS; t < 1000u + 10u * UWB_STATIC_HOLD_MS;
+         t += 7000u) {
+        CHECK(uwb_net_tier_filter(&c, false, t) == UWB_TIER_IDLE);
+    }
+    /* Any activity edge goes straight back to FAST. */
+    CHECK(uwb_net_tier_filter(&c, true, 5000000u) == UWB_TIER_FAST);
 
-    /* Any activity edge, from any rung, goes straight back to FAST. */
-    CHECK(uwb_net_tier_filter(&c, true, t_slow + 1000000u) == UWB_TIER_FAST);
-
-    /* Flapping: a person shifting in a chair must not bounce the tier. Each
-     * activity edge re-arms the FAST hold, so a still sample between two
-     * edges never demotes. */
+    /* Flapping: each edge re-arms the hold. */
     struct uwb_net_ctx cf;
     uwb_net_init(&cf, EUI);
     uint32_t t = 500u;
     for (int i = 0; i < 20; i++) {
         CHECK(uwb_net_tier_filter(&cf, true, t) == UWB_TIER_FAST);
-        t += UWB_TIER_HOLD_FAST_MS - 1u;
+        t += UWB_STATIC_HOLD_MS - 1u;
         CHECK(uwb_net_tier_filter(&cf, false, t) == UWB_TIER_FAST);
         t += 1u;
     }
 
-    /* Wrap-safe: the same sequence across the uint32 ms wrap. */
+    /* Wrap-safe across the uint32 ms wrap. */
     struct uwb_net_ctx cw;
     uwb_net_init(&cw, EUI);
     uint32_t base = 0xFFFFFF00u;
     CHECK(uwb_net_tier_filter(&cw, true, base) == UWB_TIER_FAST);
-    CHECK(uwb_net_tier_filter(&cw, false, base + UWB_TIER_HOLD_FAST_MS - 1u)
+    CHECK(uwb_net_tier_filter(&cw, false, base + UWB_STATIC_HOLD_MS - 1u)
           == UWB_TIER_FAST);
-    CHECK(uwb_net_tier_filter(&cw, false, base + UWB_TIER_HOLD_FAST_MS)
-          == UWB_TIER_SLOW);
+    CHECK(uwb_net_tier_filter(&cw, false, base + UWB_STATIC_HOLD_MS)
+          == UWB_TIER_IDLE);
 }
 
 static struct uwb_net_event ev_beacon(uint32_t fc, bool in_map, uint8_t slot)
@@ -1115,12 +1106,64 @@ static void test_blink_mode_forces_rejoin_after_stale_ka(void)
     CHECK(saw_to_scan);
 }
 
+/* A valid CONFIG_SET confirms the seat: the BLINK forced-rejoin counter is
+ * zeroed, so the next renewal is a KEEPALIVE, not UWB_ACT_TO_SCAN. */
+static void test_config_event_resets_ka_cycles(void)
+{
+    struct uwb_net_ctx c;
+    to_ranging(&c, UWB_TIER_FAST);
+    c.blink_mode = true;
+
+    uint32_t fc = 0;
+    for (unsigned i = 0; i + 1u < UWB_NET_BLINK_KA_CYCLES_MAX; i++) {
+        fc += (UWB_NET_LEASE_SF / 2u) + 1u;
+        struct uwb_net_event ev = ev_beacon(fc, false, 0);
+        uint32_t act = uwb_net_handle(&c, &ev);
+        CHECK(!(act & UWB_ACT_TO_SCAN));
+        CHECK(act & UWB_ACT_SEND_KEEPALIVE);
+    }
+    CHECK(c.blink_ka_cycles == UWB_NET_BLINK_KA_CYCLES_MAX - 1u);
+
+    struct uwb_net_event cfg; memset(&cfg, 0, sizeof(cfg));
+    cfg.kind = UWB_EV_CONFIG;
+    CHECK(uwb_net_handle(&c, &cfg) == UWB_ACT_NONE);
+    CHECK(c.blink_ka_cycles == 0);
+
+    fc += (UWB_NET_LEASE_SF / 2u) + 1u;
+    struct uwb_net_event ev = ev_beacon(fc, false, 0);
+    uint32_t act = uwb_net_handle(&c, &ev);
+    CHECK(!(act & UWB_ACT_TO_SCAN));
+    CHECK(act & UWB_ACT_SEND_KEEPALIVE);
+}
+
+/* The downlink config lives in RAM across SCAN -> JOIN -> GRANT. */
+static void test_dl_survives_rejoin(void)
+{
+    struct uwb_net_ctx c;
+    uwb_net_init(&c, EUI);
+    CHECK(c.dl.moving_sf == 1 && c.dl.static_sf == 25 && c.dl.act_seq == 0);
+
+    to_ranging(&c, UWB_TIER_FAST);
+    c.dl.moving_sf = 3; c.dl.static_sf = 10; c.dl.act_seq = 7;
+
+    c.state = UWB_ST_SCAN;
+    struct uwb_net_event b = ev_beacon(100, false, 0);
+    uwb_net_handle(&c, &b);                         /* -> JOINING */
+    CHECK(c.state == UWB_ST_JOINING);
+    struct uwb_net_event g = ev_grant(0x0009, 4, UWB_TIER_FAST, 50);
+    uwb_net_handle(&c, &g);
+    CHECK(c.state == UWB_ST_DISCOVER);
+    CHECK(c.dl.moving_sf == 3 && c.dl.static_sf == 10 && c.dl.act_seq == 7);
+}
+
 int main(void)
 {
     test_proto_ver_matches_frame_module();
     test_init();
     test_tier_params();
-    test_tier_filter();
+    test_filter_two_states();
+    test_config_event_resets_ka_cycles();
+    test_dl_survives_rejoin();
     test_scan_sleeps();
     test_scan_join();
     test_grant_discover();

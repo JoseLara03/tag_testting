@@ -33,8 +33,12 @@
  *
  * ALERT moved rather than apos because apos already has seven subtypes, its own
  * codec and its own host tests, whereas ALERT is a single type. 0xEC and 0xED
- * are reserved for CONFIG_SET / CONFIG_ACK (design spec section 4.4). */
+ * are reserved for CONFIG_SET / CONFIG_ACK (design spec section 4.4); 0xEC is
+ * now in use (below), 0xED is still reserved. */
 #define UWB_FRAME_TYPE_ALERT     0xEE
+/* 0xEC is now CONFIG_SET (gateway -> tag, proto 6); 0xED stays reserved for
+ * CONFIG_ACK. */
+#define UWB_FRAME_TYPE_CONFIG_SET 0xEC
 
 #define UWB_ADDR_GATEWAY  0x0000u
 #define UWB_ADDR_UNASSOC  0xFFFEu   /* tag src before it is granted a short addr */
@@ -64,8 +68,15 @@
  * (identity on seat_id) instead. Same class of change as 2 -> 3: the
  * MEANING of an unchanged wire format changes, so the version has to move
  * even though nothing byte-visible does. A v3 tag against a v4 gateway
- * stays deaf in SCAN -- same flag day, both firmwares reflashed together. */
-#define UWB_PROTO_VER     5
+ * stays deaf in SCAN -- same flag day, both firmwares reflashed together.
+ *
+ * Bumped 5 -> 6 on 2026-11-20 for the tag downlink config (design spec
+ * 2026-11-20-tag-downlink-config-design.md section 5.2). Unlike 3 -> 5 this DOES
+ * change a layout: KEEPALIVE grows 12 -> 15 bytes (it now reports the tag's
+ * applied moving/static periods and its last applied act_seq) and the gateway
+ * answers it with a new CONFIG_SET (0xEC, 16 bytes). A proto-5 tag's 12-byte
+ * KEEPALIVE is rejected by a proto-6 gateway and vice versa: flag day again. */
+#define UWB_PROTO_VER     6
 #define UWB_FRAME_N_CFP   11        /* ranging slots per superframe */
 #define UWB_FRAME_N_CAP   4         /* CAP Aloha mini-slots (v1) */
 
@@ -84,7 +95,8 @@
 #define UWB_FRAME_LEN_BEACON     (15 + 2 * UWB_FRAME_N_CFP)
 #define UWB_FRAME_LEN_JOIN       19
 #define UWB_FRAME_LEN_GRANT      24
-#define UWB_FRAME_LEN_KEEPALIVE  12
+#define UWB_FRAME_LEN_KEEPALIVE  15
+#define UWB_FRAME_LEN_CONFIG_SET 16
 #define UWB_FRAME_LEN_RELEASE    10
 #define UWB_FRAME_EUI_LEN        8
 
@@ -172,14 +184,38 @@ int uwb_frame_parse_grant(const uint8_t *buf, size_t len, uint8_t eui_out[8],
                           uint16_t *short_addr, uint8_t *slot_index, uint8_t *rate_tier, uint16_t *lease);
 bool uwb_frame_is_grant(const uint8_t *buf, size_t len);
 
-/* ---- KEEPALIVE and RELEASE frame builders and parsers ---- */
+/* ---- KEEPALIVE and RELEASE frame builders and parsers ----
+ * KEEPALIVE (15 B, proto 6): bytes 10 req_tier, 11 slot_index, 12 moving_sf,
+ * 13 static_sf, 14 act_seq -- the tag's APPLIED config, so the gateway can see
+ * whether a CONFIG_SET took effect. */
 int uwb_frame_keepalive_build(uint8_t *buf, size_t buf_len, uint16_t src_addr,
-                              uint8_t req_tier, uint8_t slot_index);
+                              uint8_t req_tier, uint8_t slot_index,
+                              uint8_t moving_sf, uint8_t static_sf, uint8_t act_seq);
 int uwb_frame_parse_keepalive(const uint8_t *buf, size_t len, uint16_t *src_addr,
-                              uint8_t *req_tier, uint8_t *slot_index);
+                              uint8_t *req_tier, uint8_t *slot_index,
+                              uint8_t *moving_sf, uint8_t *static_sf, uint8_t *act_seq);
 bool uwb_frame_is_keepalive(const uint8_t *buf, size_t len);
 int uwb_frame_release_build(uint8_t *buf, size_t buf_len, uint16_t src_addr);
 bool uwb_frame_is_release(const uint8_t *buf, size_t len);
+
+/* ---- CONFIG_SET (0xEC): gateway -> tag, 16 B, proto 6 ----
+ * Layout: header(10, dest = tag short addr, src = 0x0000), then bytes 10
+ * moving_sf, 11 static_sf, 12 action, 13 action_arg, 14 act_seq, 15 flags.
+ * Periods are in superframes and must satisfy 1 <= moving <= static <= max. */
+#define UWB_CFG_ACT_NONE      0
+#define UWB_CFG_ACT_CANCEL    1
+#define UWB_CFG_ACT_IDENTIFY  2
+#define UWB_CFG_SF_MAX        25
+
+struct uwb_config_set {
+    uint8_t moving_sf, static_sf, action, action_arg, act_seq, flags;
+};
+
+int  uwb_frame_config_set_build(uint8_t *buf, size_t buf_len, uint16_t dest_addr,
+                                const struct uwb_config_set *c);
+int  uwb_frame_parse_config_set(const uint8_t *buf, size_t len, uint16_t *dest_addr,
+                                struct uwb_config_set *out);
+bool uwb_frame_is_config_set(const uint8_t *buf, size_t len);
 
 /* ---- POS (0xEA): tag position report, tag -> gateway ---- */
 int  uwb_frame_pos_build(uint8_t *buf, size_t buf_len, uint16_t src_addr,
