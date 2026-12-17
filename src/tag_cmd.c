@@ -97,6 +97,75 @@ static void cmd_tier(const char *arg)
 	ble_log_send(msg);
 }
 
+/* Multi-poll diagnostics (not persistent). Every reply line is <= 19 chars +
+ * NUL for the NUS limit:
+ *   "mp"            -> "MP<i> <ok>/<miss>" per index, then "SOL <n>" and
+ *                      "us <min>/<mean>/<max>" (pos_solve() time)
+ *   "mp rst"        -> clear the statistics
+ *   "mp gap <us>"   -> gap between responses (MPOLL_GAP_US_MIN..MAX)
+ *   "mp raw on|off" -> publish unsolved ranges (RAW POS7) */
+static uint32_t cap_u(uint32_t v, uint32_t max)
+{
+	return v > max ? max : v;
+}
+
+static bool cmd_mp(const char *buf)
+{
+	char msg[24];
+
+	if (strcmp(buf, "mp") == 0) {
+		static struct mpoll_stats s;   /* BT RX thread only; keeps the stack small */
+
+		uwb_mpoll_stats_get(&s);
+		for (unsigned i = 0; i < MPOLL_MAX; i++) {
+			snprintf(msg, sizeof(msg), "MP%u %u/%u\n", i,
+				 (unsigned)cap_u(s.ok[i], 999999u),
+				 (unsigned)cap_u(s.miss[i], 999999u));
+			ble_log_send(msg);
+		}
+		if (s.solve_n == 0) {
+			ble_log_send("SOL 0\n");
+		} else {
+			/* Two lines: "SOL <n> <min>/<mean>/<max>" would not fit 20 B. */
+			snprintf(msg, sizeof(msg), "SOL %u\n",
+				 (unsigned)cap_u(s.solve_n, 999999u));
+			ble_log_send(msg);
+			snprintf(msg, sizeof(msg), "us %u/%u/%u\n",
+				 (unsigned)cap_u(s.solve_min_us, 9999u),
+				 (unsigned)cap_u((uint32_t)(s.solve_sum_us / s.solve_n), 9999u),
+				 (unsigned)cap_u(s.solve_max_us, 9999u));
+			ble_log_send(msg);
+		}
+		return true;
+	}
+	if (strcmp(buf, "mp rst") == 0) {
+		uwb_mpoll_stats_reset();
+		ble_log_send("MP rst\n");
+		return true;
+	}
+	if (strncmp(buf, "mp gap ", 7) == 0) {
+		const char *p = buf + 7;
+		uint32_t v;
+
+		if (!parse_u32(&p, &v) || *p != '\0' || v > 0xFFFFu ||
+		    uwb_mpoll_gap_set((uint16_t)v) != 0) {
+			snprintf(msg, sizeof(msg), "MP gap %u-%u\n",
+				 (unsigned)MPOLL_GAP_US_MIN, (unsigned)MPOLL_GAP_US_MAX);
+			ble_log_send(msg);
+			return true;
+		}
+		snprintf(msg, sizeof(msg), "MP gap %u\n", (unsigned)v);
+		ble_log_send(msg);
+		return true;
+	}
+	if (strcmp(buf, "mp raw on") == 0 || strcmp(buf, "mp raw off") == 0) {
+		uwb_mpoll_raw_set(strcmp(buf, "mp raw on") == 0);
+		ble_log_send(uwb_mpoll_raw_get() ? "MP raw on\n" : "MP raw off\n");
+		return true;
+	}
+	return false;
+}
+
 static void tag_cmd_on_rx(const uint8_t *data, uint16_t len)
 {
 	char buf[24];
@@ -229,6 +298,13 @@ static void tag_cmd_on_rx(const uint8_t *data, uint16_t len)
 	if (strncmp(buf, "blink", 5) == 0 && (buf[5] == '\0' || buf[5] == ' ')) {
 		if (!blink_cfg_on_cmd(buf)) {
 			ble_log_send("BLINK ?\n");
+		}
+		return;
+	}
+
+	if (strncmp(buf, "mp", 2) == 0 && (buf[2] == '\0' || buf[2] == ' ')) {
+		if (!cmd_mp(buf)) {
+			ble_log_send("MP ?\n");
 		}
 		return;
 	}

@@ -445,35 +445,138 @@ bool pos_last_get(float *x, float *y)
     return true;
 }
 
-void position_publish(const struct pos_result *pos, uint8_t n_anchors,
-                      uint16_t src_addr)
+/* ---- Multi-poll statistics and runtime knobs --------------------------- */
+static struct mpoll_stats mp_stats;
+static struct k_spinlock  mp_lock;
+static volatile uint16_t  mp_gap_us = MPOLL_GAP_US_DEFAULT;
+static volatile bool      mp_raw;
+static uint16_t           pos7_fix_cnt;
+
+bool uwb_mpoll_raw_get(void) { return mp_raw; }
+void uwb_mpoll_raw_set(bool on) { mp_raw = on; }
+uint16_t uwb_mpoll_gap_get(void) { return mp_gap_us; }
+
+int uwb_mpoll_gap_set(uint16_t us)
 {
-    char xs[16], ys[16];
+    if (us < MPOLL_GAP_US_MIN || us > MPOLL_GAP_US_MAX) {
+        return -ERANGE;
+    }
+    mp_gap_us = us;
+    return 0;
+}
 
-    last_pos_x     = pos->x;
-    last_pos_y     = pos->y;
-    last_pos_valid = true;
+const struct mpoll_stats *uwb_mpoll_stats(void) { return &mp_stats; }
 
-    /* The BLE console line stays alongside the UWB frame. It is the only
-     * independent check that the tag solved what the gateway received, and
-     * during bring-up that is worth one twr_log() call. */
-    fmt_coord(xs, sizeof(xs), pos->x);
-    fmt_coord(ys, sizeof(ys), pos->y);
-    twr_log("P:%s,%s\n", xs, ys);
+void uwb_mpoll_stats_get(struct mpoll_stats *out)
+{
+    k_spinlock_key_t k = k_spin_lock(&mp_lock);
 
-    uint8_t buf[UWB_FRAME_LEN_POS];
-    int len = uwb_frame_pos_build(buf, sizeof(buf), src_addr,
-                                  pos->x, pos->y, pos->residual_m,
-                                  n_anchors, batt_soc_cached());
+    *out = mp_stats;
+    k_spin_unlock(&mp_lock, k);
+}
+
+void uwb_mpoll_stats_reset(void)
+{
+    k_spinlock_key_t k = k_spin_lock(&mp_lock);
+
+    mpoll_stats_reset(&mp_stats);
+    k_spin_unlock(&mp_lock, k);
+}
+
+void uwb_mpoll_note(uint8_t n_polled, uint8_t ok_mask)
+{
+    k_spinlock_key_t k = k_spin_lock(&mp_lock);
+
+    mpoll_stats_note(&mp_stats, n_polled, ok_mask);
+    k_spin_unlock(&mp_lock, k);
+}
+
+void uwb_mpoll_note_solve(uint32_t us)
+{
+    k_spinlock_key_t k = k_spin_lock(&mp_lock);
+
+    mpoll_stats_solve(&mp_stats, us);
+    k_spin_unlock(&mp_lock, k);
+}
+
+/* Metres -> signed millimetres, rounded half away from zero; NaN/huge -> 0. */
+static int32_t m_to_mm(float v)
+{
+    if (!(v > -2000000.0f && v < 2000000.0f)) {
+        return 0;
+    }
+    v *= 1000.0f;
+    return (int32_t)(v < 0.0f ? v - 0.5f : v + 0.5f);
+}
+
+void position_publish7(const struct pos_result *pos, const uint16_t used[MPOLL_MAX],
+                       const uint16_t range_mm[MPOLL_MAX], uint8_t n_used,
+                       uint16_t src_addr, uint8_t flags, const struct uwb_dl *dl)
+{
+    struct twr_pos p;
+    uint16_t dest;
+
+    if (used == NULL || dl == NULL || n_used == 0 || n_used > MPOLL_MAX ||
+        (pos == NULL && range_mm == NULL)) {
+        return;
+    }
+
+    memset(&p, 0, sizeof(p));
+    p.fix_cnt  = pos7_fix_cnt++;
+    p.batt     = batt_soc_cached();
+    p.flags    = flags & (TWR_POS_F_MOVING | TWR_POS_F_ALERT);
+    p.moving_p = (uint16_t)(dl->moving_sf * 2u);   /* 100 ms units */
+    p.static_p = (uint16_t)(dl->static_sf * 2u);
+    p.act_seq  = dl->act_seq;
+    for (int i = 0; i < 4; i++) {
+        p.anchors[i] = (i < n_used) ? used[i] : 0xFFFFu;
+    }
+
+    if (pos != NULL) {
+        char xs[16], ys[16];
+        float res_mm = pos->residual_m * 1000.0f;
+
+        last_pos_x     = pos->x;
+        last_pos_y     = pos->y;
+        last_pos_valid = true;
+
+        p.u.fix.x_mm   = m_to_mm(pos->x);
+        p.u.fix.y_mm   = m_to_mm(pos->y);
+        p.u.fix.res_mm = (res_mm > 0.0f && res_mm < 65535.0f)
+                       ? (uint16_t)(res_mm + 0.5f) : (res_mm >= 65535.0f ? 65535u : 0u);
+        dest = used[0];
+
+        /* The BLE console line stays alongside the UWB frame: the only
+         * independent check that the tag solved what the gateway received. */
+        fmt_coord(xs, sizeof(xs), pos->x);
+        fmt_coord(ys, sizeof(ys), pos->y);
+        twr_log("P:%s,%s\n", xs, ys);
+    } else {
+        p.flags |= TWR_POS_F_RAW;
+        dest = used[0];
+        for (int i = 0; i < 4; i++) {
+            p.u.raw.range_mm[i] = (i < n_used) ? range_mm[i] : MPOLL_RANGE_NONE;
+        }
+        for (int i = 0; i < n_used; i++) {
+            if (range_mm[i] != MPOLL_RANGE_NONE) {
+                dest = used[i];   /* first anchor that answered */
+                break;
+            }
+        }
+        twr_log("P:RAW\n");
+    }
+
+    uint8_t buf[TWR_POS_LEN];
+    int len = twr_pos_build(buf, sizeof(buf), src_addr, dest, &p);
+
     if (len < 0) {
         return;
     }
 
-    /* Force IDLE before this TX: the last anchor exchange of the sweep can
-     * time out at the kernel level with no DW3000 event, leaving the PHY in
-     * an unknown state, and an immediate-TX command is not honoured from
-     * non-IDLE. Nothing has been transmitted or received yet at this point,
-     * so there is no new abort here for dwt_writesysstatuslo() to clear. */
+    /* Force IDLE before this TX: the multi-poll exchange can end with the PHY
+     * in an unknown state, and an immediate-TX command is not honoured from
+     * non-IDLE. Nothing has been transmitted or received since, so there is no
+     * new abort here for dwt_writesysstatuslo() to clear. */
     dwt_forcetrxoff();
 
     uwb_frame_set_seq_num(buf, frame_seq_nb++);
@@ -490,10 +593,8 @@ void position_publish(const struct pos_result *pos, uint8_t n_anchors,
     /* Bounded poll for TXFRS rather than wait_event(): that helper opens with
      * k_sem_reset() and closes with a global port_DisableEXT_IRQ(), which is
      * destructive to the runner's own RX arming (see src/uwb_radio_owner.h).
-     * Polling the status register touches no shared IRQ state. The frame is
-     * ~1.3 ms of airtime; 30 iterations at 100 us each is ~3 ms, leaving
-     * headroom against T_SLOT_MS=24 while still catching a stuck radio well
-     * short of the next tag's slot. */
+     * The frame is ~1.3 ms of airtime; 30 iterations at 100 us each is ~3 ms,
+     * leaving headroom against T_SLOT_MS=24. */
     for (int i = 0; i < 30; i++) {
         if (dwt_readsysstatuslo() & DWT_INT_TXFRS_BIT_MASK) {
             dwt_writesysstatuslo(DWT_INT_TXFRS_BIT_MASK);
@@ -507,11 +608,11 @@ void position_publish(const struct pos_result *pos, uint8_t n_anchors,
 
 /*
  * Transmit one TDoA BLINK (0xF0). Same transmit sequence as
- * position_publish() above -- deliberately, so the two share the forced-IDLE
+ * position_publish7() above -- deliberately, so the two share the forced-IDLE
  * entry, the shared frame_seq_nb, and the bounded TXFRS poll rather than
  * growing a second, subtly different TX path. Call from the runner thread
  * only, inside its own CFP slot: no uwb_radio_owner claim, exactly like
- * position_publish().
+ * position_publish7().
  *
  * blink_seq is a plain per-tag counter that wraps at 256. The gateway's
  * collector keys groups on (tag_addr, blink_seq) with a 150 ms window, far
@@ -560,7 +661,7 @@ void blink_publish(uint16_t src_addr, bool alert_pending, bool moving,
         return;
     }
 
-    /* Force IDLE before this TX, for the reason position_publish() states:
+    /* Force IDLE before this TX, for the reason position_publish7() states:
      * an immediate-TX command is not honoured from a non-IDLE PHY. Also the
      * pre-arm step a delayed TX needs -- see the function comment above. */
     dwt_forcetrxoff();
@@ -582,7 +683,7 @@ void blink_publish(uint16_t src_addr, bool alert_pending, bool moving,
     }
 
     /* The fixed 30 * 100 us = 3 ms bound below is sized for an IMMEDIATE
-     * TX's own airtime (~1.3 ms) -- position_publish()'s comment on the same
+     * TX's own airtime (~1.3 ms) -- position_publish7()'s comment on the same
      * shape explains why a bounded poll is used at all instead of
      * wait_event(). A delayed BLINK can legitimately not fire for most of a
      * superframe (up to ~146 ms at the last slot, per

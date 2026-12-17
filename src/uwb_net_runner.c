@@ -172,6 +172,14 @@ static uint8_t      abcn_buf[TWR_ABCN_MAX_LEN];
 static dwt_rxdiag_t disc_diag;
 /* Source address of the multi-poll of the next slot; set by runner_fn. */
 static uint16_t     sweep_src_addr;
+/* Result of the last multi-poll, kept for the POS7 publish: the anchors that
+ * answered (and made it into pos_meas[]), and the full polled list with its
+ * per-index range in mm (MPOLL_RANGE_NONE for a silent anchor) for RAW. Runner
+ * thread only. */
+static uint16_t     sweep_used[MPOLL_MAX];
+static uint16_t     sweep_polled[MPOLL_MAX];
+static uint16_t     sweep_range_mm[MPOLL_MAX];
+static uint8_t      sweep_n_polled;
 /* Discover-vs-sweep decision and its state. Pure and host-tested in
  * uwb_net.c/tests/uwb_net -- it used to be three file-scope variables and an
  * inline condition here, and in that shape it latched the tag out of ranging
@@ -461,26 +469,39 @@ finish:
  * One multi-poll of the best (up to) 4 anchors of the table. Fills `out` with
  * one pos_meas per anchor that answered and returns the count (0 when nothing
  * was selected or the exchange failed).
- *
- * TASK 7 TO FINISH: this is the minimal wiring that keeps the runner coherent
- * now that the anchor sweep is gone. Task 7 adds the mpoll_stats note, the
- * runtime gap (`mp gap`), the RAW path (which needs the per-index ranges, not
- * only the answered ones) and the POS7 publish.
+ * Also records the statistics (`mp`), and leaves the polled list with its
+ * per-index ranges in sweep_polled[]/sweep_range_mm[] (RAW publish) and the
+ * answered anchors in sweep_used[] (same order as `out`).
  */
 static int anchor_sweep(struct pos_meas *out, size_t max)
 {
     uint16_t sel[MPOLL_MAX];
     uint8_t  n_sel = anchor_tab_select(&atab, sel);
 
+    sweep_n_polled = 0;
     if (n_sel == 0) {
         return 0;
     }
 
     struct mpoll_resp rsp[MPOLL_MAX];
 
-    if (uwb_mpoll_exchange(sweep_src_addr, sel, n_sel, MPOLL_GAP_US_DEFAULT, rsp) < 0) {
+    if (uwb_mpoll_exchange(sweep_src_addr, sel, n_sel, uwb_mpoll_gap_get(), rsp) < 0) {
+        uwb_mpoll_note(n_sel, 0);
         return 0;
     }
+
+    uint8_t ok_mask = 0;
+
+    for (uint8_t i = 0; i < n_sel; i++) {
+        sweep_polled[i]   = sel[i];
+        sweep_range_mm[i] = rsp[i].ok ? mpoll_range_to_mm(rsp[i].range_m)
+                                      : MPOLL_RANGE_NONE;
+        if (rsp[i].ok) {
+            ok_mask |= (uint8_t)(1u << i);
+        }
+    }
+    sweep_n_polled = n_sel;
+    uwb_mpoll_note(n_sel, ok_mask);
 
     /* One dz for every anchor: all anchors are ceiling-mounted at one height.
      * Read once per exchange -- it can change under us from the BT RX thread
@@ -499,10 +520,18 @@ static int anchor_sweep(struct pos_meas *out, size_t max)
         out[n].y       = ay;
         out[n].dz      = dz;
         out[n].range_m = rsp[i].range_m;
+        sweep_used[n]  = sel[i];
         n++;
     }
 
     return (int)n;
+}
+
+/* POS7 flags from the runner's own state. */
+static uint8_t p7_flags(void)
+{
+    return (uint8_t)((motion_moving ? TWR_POS_F_MOVING : 0u) |
+                     (tag_alert_active() ? TWR_POS_F_ALERT : 0u));
 }
 
 int uwb_radio_discover(struct pos_meas *out, size_t max)
@@ -1052,7 +1081,7 @@ static void runner_fn(void *p1, void *p2, void *p3)
          * versa), and ensures it runs before UWB_ACT_SLEEP -- an alert that
          * loses the race to sleep would wait a whole superframe to go out.
          * No uwb_radio_owner claim and no new wait_event() caller: the runner
-         * already owns the radio here, exactly like position_publish(). */
+         * already owns the radio here, exactly like position_publish7(). */
         if (act & UWB_ACT_SEND_ALERT) {
             struct uwb_alert a;
             uint32_t now = uwb_radio_now_ms();
@@ -1223,8 +1252,16 @@ static void runner_fn(void *p1, void *p2, void *p3)
                                                   NULL, NULL) ? seed : NULL;
 
                 struct pos_result pos;
-                bool solved = (n >= 3) &&
-                              pos_solve(meas, (size_t)n, seed_p, &pos);
+                const bool raw = uwb_mpoll_raw_get();
+                bool solved = false;
+
+                /* RAW mode (`mp raw on`) publishes the ranges unsolved. */
+                if (n >= 3 && !raw) {
+                    uint32_t t_c = k_cycle_get_32();
+
+                    solved = pos_solve(meas, (size_t)n, seed_p, &pos);
+                    uwb_mpoll_note_solve(k_cyc_to_us_floor32(k_cycle_get_32() - t_c));
+                }
 
                 /* Run the filter on every sweep that produced ranges, whether
                  * or not the snapshot converged: the gating and the ZUPT are
@@ -1284,7 +1321,12 @@ static void runner_fn(void *p1, void *p2, void *p3)
                         pos.x = fx;
                         pos.y = fy;
                     }
-                    position_publish(&pos, (uint8_t)n, ctx.short_addr);
+                    position_publish7(&pos, sweep_used, NULL, (uint8_t)n,
+                                      ctx.short_addr, p7_flags(), &ctx.dl);
+                } else if (raw && n >= 3) {
+                    position_publish7(NULL, sweep_polled, sweep_range_mm,
+                                      sweep_n_polled, ctx.short_addr,
+                                      p7_flags(), &ctx.dl);
                 }
 
 

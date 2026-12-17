@@ -7,6 +7,7 @@
 #include "uwb_net_runner.h"   /* uwb_net_set_tier, uwb_tier_t */
 #include "pos_solver.h"
 #include "mpoll_core.h"
+#include "uwb_dl.h"
 
 /* Start the interrupt-driven SS-TWR initiator (spawns ranging + BLE threads).
  * Call after uwb_init() has configured the DW3000 PHY. */
@@ -47,16 +48,45 @@ struct mpoll_resp { bool ok; float range_m; };
 int uwb_mpoll_exchange(uint16_t my_addr, const uint16_t *addr, uint8_t n,
                        uint16_t gap_us, struct mpoll_resp out[]);
 
-/* Report a solved fix: logs the BLE "P:x,y" line and transmits a 0xEA POS frame
- * to the gateway. Call from the runner thread only, inside its own CFP slot —
- * it transmits on the DW3000 without taking a uwb_radio_owner claim, because
- * the runner already owns the radio there. */
-void position_publish(const struct pos_result *pos, uint8_t n_anchors,
-                      uint16_t src_addr);
+/* Report a fix as a POS7 (0xF3) frame to the reporting anchor, and log the BLE
+ * "P:x,y" line. Call from the runner thread only, inside its own CFP slot --
+ * it transmits on the DW3000 without a uwb_radio_owner claim, because the
+ * runner already owns the radio there.
+ *
+ * pos != NULL: normal fix, used[0..n_used-1] = the anchors that answered, in
+ *   poll order (range_mm is ignored). dest = used[0].
+ * pos == NULL: RAW (twr_pos RAW flag, no solve): used[0..n_used-1] = the
+ *   POLLED list in poll order and range_mm[i] its range in mm
+ *   (mpoll_range_to_mm(), MPOLL_RANGE_NONE for an anchor that stayed silent),
+ *   so range_mm[] stays index-aligned with anchors[] as the wire format
+ *   requires. dest = the first anchor that answered.
+ * flags: TWR_POS_F_MOVING / TWR_POS_F_ALERT from the runner (RAW is added here).
+ * dl: the tag's applied periods and act_seq. */
+void position_publish7(const struct pos_result *pos, const uint16_t used[MPOLL_MAX],
+                       const uint16_t range_mm[MPOLL_MAX], uint8_t n_used,
+                       uint16_t src_addr, uint8_t flags, const struct uwb_dl *dl);
+
+/* ---- Multi-poll runtime knobs and statistics (NUS `mp` commands) ----
+ * Not persistent. Written by the runner thread, read/changed from the BT RX
+ * thread: the statistics are guarded by a spinlock (copy / reset / note), the
+ * gap and RAW flag are single aligned loads/stores. */
+bool     uwb_mpoll_raw_get(void);
+void     uwb_mpoll_raw_set(bool on);
+uint16_t uwb_mpoll_gap_get(void);
+int      uwb_mpoll_gap_set(uint16_t us);   /* -ERANGE outside MPOLL_GAP_US_MIN..MAX */
+/* Pointer to the live statistics (plan API); read it only for a quick look. */
+const struct mpoll_stats *uwb_mpoll_stats(void);
+/* Consistent snapshot, safe from any thread. */
+void     uwb_mpoll_stats_get(struct mpoll_stats *out);
+void     uwb_mpoll_stats_reset(void);
+/* Runner thread: one exchange (bit i of ok_mask = index i answered) and one
+ * pos_solve() duration in microseconds. */
+void     uwb_mpoll_note(uint8_t n_polled, uint8_t ok_mask);
+void     uwb_mpoll_note_solve(uint32_t us);
 
 /* Transmit one TDoA BLINK (0xF0) with the tag's granted short address -- the
  * same address its POS frames use, which is how the gateway resolves a stable
- * Tid from its seat table. Same call contract as position_publish(): runner
+ * Tid from its seat table. Same call contract as position_publish7(): runner
  * thread only, inside its own CFP slot, no uwb_radio_owner claim.
  *
  * tx_at: 0 sends immediately (DWT_START_TX_IMMEDIATE); nonzero arms a
@@ -77,7 +107,7 @@ void position_publish(const struct pos_result *pos, uint8_t n_anchors,
 void blink_publish(uint16_t src_addr, bool alert_pending, bool moving,
                    uint32_t tx_at);
 
-/* Last position cached by position_publish(), for the alert frame's last_x/
+/* Last position cached by position_publish7(), for the alert frame's last_x/
  * last_y. Returns false (leaving the pointed-to x and y untouched) when there
  * has never been a fix -- the caller sends NaN in that case. */
 bool pos_last_get(float *x, float *y);
