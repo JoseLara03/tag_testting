@@ -52,6 +52,19 @@ void uwb_net_runner_sched_reset_stats(void);
  * they would not fit before the BLINK, and CONFIG_SETs rejected as invalid. */
 void uwb_net_runner_dl_get(uint32_t *rx, uint32_t *skip, uint32_t *bad);
 
+/* `ab` -- superframe-sync source and passive-discovery counters. */
+struct uwb_ab_stats {
+    bool     src_valid;
+    uint16_t src_addr;    /* 0 = the gateway */
+    uint8_t  src_hop;     /* 0 = the gateway */
+    uint32_t offset_us;   /* announced offset of the source from the superframe start */
+    uint8_t  tab_n;       /* valid anchor-table entries after the last round */
+    uint8_t  heard;       /* anchors heard in the last passive round */
+    uint32_t rx_total;    /* ABCN frames received (cleared by `ab rst`) */
+};
+void uwb_net_runner_ab_get(struct uwb_ab_stats *out);
+void uwb_net_runner_ab_reset(void);
+
 /* `pwr scan` -- coverage-probe ladder rung and the interval it implies. */
 void uwb_net_runner_scan_get(uint8_t *rung, uint32_t *next_ms);
 

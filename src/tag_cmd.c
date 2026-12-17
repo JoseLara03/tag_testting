@@ -166,6 +166,43 @@ static bool cmd_mp(const char *buf)
 	return false;
 }
 
+/* Superframe-sync / passive-discovery diagnostics. Every line <= 19 chars +
+ * NUL for the NUS limit:
+ *   "ab"     -> "SY <addr hex> h<hop>" (source; "SY none"), "OF <offset us>",
+ *               "AB <in table> <heard last round>", "RX <ABCN received>"
+ *   "ab rst" -> clear the RX counter */
+static bool cmd_ab(const char *buf)
+{
+	char msg[24];
+
+	if (strcmp(buf, "ab rst") == 0) {
+		uwb_net_runner_ab_reset();
+		ble_log_send("AB rst\n");
+		return true;
+	}
+	if (strcmp(buf, "ab") != 0) {
+		return false;
+	}
+
+	struct uwb_ab_stats s;
+
+	uwb_net_runner_ab_get(&s);
+	if (s.src_valid) {
+		snprintf(msg, sizeof(msg), "SY %04X h%u\n", (unsigned)s.src_addr,
+			 (unsigned)(s.src_hop > 9u ? 9u : s.src_hop));
+	} else {
+		snprintf(msg, sizeof(msg), "SY none\n");
+	}
+	ble_log_send(msg);
+	snprintf(msg, sizeof(msg), "OF %u\n", (unsigned)cap_u(s.offset_us, 999999u));
+	ble_log_send(msg);
+	snprintf(msg, sizeof(msg), "AB %u %u\n", (unsigned)s.tab_n, (unsigned)s.heard);
+	ble_log_send(msg);
+	snprintf(msg, sizeof(msg), "RX %u\n", (unsigned)cap_u(s.rx_total, 999999u));
+	ble_log_send(msg);
+	return true;
+}
+
 static void tag_cmd_on_rx(const uint8_t *data, uint16_t len)
 {
 	char buf[24];
@@ -298,6 +335,13 @@ static void tag_cmd_on_rx(const uint8_t *data, uint16_t len)
 	if (strncmp(buf, "blink", 5) == 0 && (buf[5] == '\0' || buf[5] == ' ')) {
 		if (!blink_cfg_on_cmd(buf)) {
 			ble_log_send("BLINK ?\n");
+		}
+		return;
+	}
+
+	if (strncmp(buf, "ab", 2) == 0 && (buf[2] == '\0' || buf[2] == ' ')) {
+		if (!cmd_ab(buf)) {
+			ble_log_send("AB ?\n");
 		}
 		return;
 	}

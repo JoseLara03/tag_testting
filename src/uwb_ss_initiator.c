@@ -608,7 +608,7 @@ void position_publish7(const struct pos_result *pos, const uint16_t used[MPOLL_M
      * k_sem_reset() and closes with a global port_DisableEXT_IRQ(), which is
      * destructive to the runner's own RX arming (see src/uwb_radio_owner.h).
      * The frame is ~1.3 ms of airtime; 30 iterations at 100 us each is ~3 ms,
-     * leaving headroom against T_SLOT_MS=24. */
+     * leaving headroom against the T_SLOT_MS=8 multi-poll slot. */
     for (int i = 0; i < 30; i++) {
         if (dwt_readsysstatuslo() & DWT_INT_TXFRS_BIT_MASK) {
             dwt_writesysstatuslo(DWT_INT_TXFRS_BIT_MASK);
