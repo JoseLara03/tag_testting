@@ -12,7 +12,8 @@
  */
 
 #include "uwb_ss_initiator.h"   /* also pulls in uwb_net_runner.h for uwb_net_set_tier */
-#include "uwb_wave_frame.h"
+#include "mpoll_core.h"
+#include "twr_frame.h"
 #include "port.h"
 #include "deca_device_api.h"
 #include "ble_log.h"
@@ -26,6 +27,7 @@
 
 #include <zephyr/kernel.h>
 #include <string.h>
+#include <errno.h>
 #include <stdio.h>
 #include <stdarg.h>
 
@@ -39,33 +41,12 @@
 #define PRE_TIMEOUT                  128U
 /* RNG_FAST_MS / RNG_SLOW_MS removed — cadence now owned by uwb_net_runner. */
 
-/* Settle time between anchors within one cycle (radio turnaround margin). */
-#define INTER_ANCHOR_DELAY_MS  10U
-
 /* Margin blink_publish() leaves between the end of its k_sleep() and a
  * delayed BLINK's tx_at, for the bounded busy-poll after it to actually
  * catch TXFRS. See blink_publish()'s own comment for the full reasoning. */
 #define BLINK_POLL_MARGIN_MS   5U
 
-/* SPEED_OF_LIGHT is a Qorvo shared_defines macro not present in this project's
- * driver headers; define it locally (m/s, as used by the Qorvo examples). */
-#define SPEED_OF_LIGHT  299702547.0
-
-/* ---- Frames (tag convention: no FCS placeholder; +FCS_LEN in writetxfctrl) -- */
-#define RX_BUF_LEN               32
-
-/* ---- Positioning frames (addressed; anchor self-reports its (x,y)) --------
- * Poll : [hdr 0..9][anchor_id @10]
- * Resp : [hdr 0..9][anchor_id @10][poll_rx_ts @11..14][resp_tx_ts @15..18]
- *        [x f32 @19..22][y f32 @23..26]
- * Distinct from the non-addressed calibration frames above. */
-#define POS_RESP_LEN_MIN  (UWB_WAVE_POS_ANCHOR_Y_IDX + (int)sizeof(float) + FCS_LEN)
-
-static uint8_t pos_poll_msg[] = UWB_WAVE_POS_POLL_INIT;
-static uint8_t pos_resp_ref[] = UWB_WAVE_POS_RESP_INIT;
-
 static uint8_t  frame_seq_nb;
-static uint8_t  rx_buf[RX_BUF_LEN];
 
 /* ---- BLE result message queue ---------------------------------------------- */
 #define TWR_MSG_LEN  20
@@ -114,10 +95,115 @@ static void ble_tx_fn(void *p1, void *p2, void *p3)
 static volatile irq_evt_t last_evt;
 static K_SEM_DEFINE(irq_sem, 0, 1);
 
-static void cb_txdone(const dwt_cb_data_t *d) { ARG_UNUSED(d); last_evt = EVT_TXFRS; k_sem_give(&irq_sem); }
-static void cb_rxok  (const dwt_cb_data_t *d) { ARG_UNUSED(d); last_evt = EVT_RXFCG; k_sem_give(&irq_sem); }
-static void cb_rxto  (const dwt_cb_data_t *d) { ARG_UNUSED(d); last_evt = EVT_RXTO;  k_sem_give(&irq_sem); }
-static void cb_rxerr (const dwt_cb_data_t *d) { ARG_UNUSED(d); last_evt = EVT_RXERR; k_sem_give(&irq_sem); }
+/* ---- Multi-poll capture window ---------------------------------------------
+ * While mp_window is set, cb_rxok()/cb_rxto()/cb_rxerr() (they run in the GPIO
+ * ISR via dwt_isr()) capture up to mp_max response frames and re-arm the
+ * receiver themselves, because the anchors answer 545 uus apart and a thread
+ * hand-off per frame (semaphore, scheduler, SPI from thread context) cannot
+ * re-arm inside the 60 us gap between one response and the next preamble.
+ *
+ * Ownership: the thread sets everything up with the IRQ masked or before the
+ * poll is sent, the ISR is the only writer of mp_cap[]/mp_ncap while the window
+ * is open, and the thread reads them only after it has masked the IRQ and
+ * ended the window with dwt_forcetrxoff(). Outside a window every callback
+ * behaves exactly as before (wait_event() path untouched). */
+#define MP_CAP_LEN     24u   /* longest frame captured, excl. FCS (RESP7 is 20) */
+
+struct mp_capture {
+    uint32_t rx_ts_lo32;
+    int32_t  clk_off;
+    uint8_t  len;                 /* excl. FCS */
+    uint8_t  data[MP_CAP_LEN];
+};
+
+static struct mp_capture   mp_cap[MPOLL_MAX];
+static volatile uint8_t    mp_ncap;
+static volatile uint8_t    mp_max;
+static volatile bool       mp_window;
+static volatile bool       mp_tx_done;
+static volatile uint16_t   mp_my_addr;   /* RESP7 dest accepted in the ISR */
+static volatile uint32_t   last_rx_status;
+
+uint32_t uwb_last_rx_status(void)
+{
+    return last_rx_status;
+}
+
+static void cb_txdone(const dwt_cb_data_t *d)
+{
+    ARG_UNUSED(d);
+    last_evt = EVT_TXFRS;
+    mp_tx_done = true;
+    k_sem_give(&irq_sem);
+}
+
+static void cb_rxok(const dwt_cb_data_t *d)
+{
+    last_rx_status = d->status;
+    last_evt = EVT_RXFCG;
+
+    if (mp_window) {
+        uint8_t  k    = mp_ncap;
+        uint16_t flen = d->datalength;   /* includes the 2-byte FCS */
+        bool     good = (k < mp_max) &&
+                        flen >= (uint16_t)(TWR_RESP_LEN + FCS_LEN) &&
+                        flen <= (uint16_t)(MP_CAP_LEN + FCS_LEN);
+        /* Re-arm FIRST: the registers read below (RX timestamp, clock
+         * offset, the data buffer) are not overwritten until the next frame's
+         * RMARKER / PHR, at least one preamble (~260 us) away, while every SPI
+         * transaction spent before the re-arm eats the 60 us gap. Whether the
+         * frame is really a RESP7 for us is only known after the read, so the
+         * receiver is always re-armed here and switched off below once the
+         * last wanted frame has been captured. */
+        if (good) {
+            struct mp_capture *c = &mp_cap[k];
+            uint8_t len = (uint8_t)(flen - FCS_LEN);
+
+            (void)dwt_rxenable(DWT_START_RX_IMMEDIATE);
+            dwt_readrxdata(c->data, len, 0);
+            /* Byte compares only: type 0xF4 at [9], dest (LE) at [5..6]. A
+             * foreign frame must not use up a capture slot. */
+            if (c->data[9] == TWR_FRAME_TYPE_RESP &&
+                c->data[5] == (uint8_t)(mp_my_addr & 0xFFu) &&
+                c->data[6] == (uint8_t)(mp_my_addr >> 8)) {
+                c->rx_ts_lo32 = dwt_readrxtimestamplo32();
+                c->clk_off    = (int32_t)dwt_readclockoffset();
+                c->len        = len;
+                mp_ncap = (uint8_t)(k + 1u);
+                if ((uint8_t)(k + 1u) >= mp_max) {
+                    dwt_forcetrxoff();
+                }
+            }
+        } else if (k < mp_max) {
+            (void)dwt_rxenable(DWT_START_RX_IMMEDIATE);   /* wrong length: keep listening */
+        }
+        k_sem_give(&irq_sem);
+        return;
+    }
+    k_sem_give(&irq_sem);
+}
+
+static void cb_rxto(const dwt_cb_data_t *d)
+{
+    ARG_UNUSED(d);
+    last_evt = EVT_RXTO;
+    if (mp_window && mp_ncap < mp_max) {
+        (void)dwt_rxenable(DWT_START_RX_IMMEDIATE);
+        return;
+    }
+    k_sem_give(&irq_sem);
+}
+
+static void cb_rxerr(const dwt_cb_data_t *d)
+{
+    ARG_UNUSED(d);
+    last_evt = EVT_RXERR;
+    if (mp_window && mp_ncap < mp_max) {
+        (void)dwt_rxenable(DWT_START_RX_IMMEDIATE);
+        return;
+    }
+    k_sem_give(&irq_sem);
+}
 
 /*
  * Enable DW3000 IRQ, wait for an event, then disable IRQ.
@@ -164,17 +250,6 @@ irq_evt_t wait_event(k_timeout_t timeout)
     return last_evt;
 }
 
-/* ---- Little-endian 4-byte timestamp field reader --------------------------- */
-static uint32_t get_ts_4b(const uint8_t *b)
-{
-    uint32_t ts = 0;
-
-    for (int i = 0; i < 4; i++) {
-        ts |= (uint32_t)b[i] << (i * 8);
-    }
-    return ts;
-}
-
 /* ---- SS-TWR ranging thread ------------------------------------------------- */
 #define SS_TWR_PRIO   2
 /* 4096, not 2048: the calibration path is by far the deepest in this firmware.
@@ -193,69 +268,156 @@ static struct k_thread ss_twr_tid;
 #define INT_RX_PHASE  (DWT_INT_RXFCG_BIT_MASK | DWT_INT_RXFTO_BIT_MASK | \
                        DWT_INT_RXPTO_BIT_MASK  | SYS_STATUS_ALL_RX_ERR)
 
-/*
- * Run a single addressed SS-TWR exchange against anchor `aid`. On a valid,
- * id-matched response, writes the range in metres to *range_m and the anchor's
- * self-reported coordinates to *ax and *ay, then returns true. Returns false on
- * timeout, RX error, wrong magic, or an anchor_id mismatch. Relies on the
- * rx-after-tx delay / timeout / antenna delay configured by ss_twr_fn.
- */
-bool do_one_range_anchor(uint8_t aid, float *range_m, float *ax, float *ay)
+/* Timing of the poll, in UUS, used to place the RX-on instant (see
+ * uwb_mpoll_exchange()). Response preamble+SFD (SHR) at PLEN_256 is 268.654 us
+ * = 262 uus; a frame byte costs ~9.4 us at 850 kbps, rounded up to 10 uus;
+ * PHR ~22 us. */
+#define MPOLL_RESP_SHR_UUS    262U
+#define MPOLL_PHR_UUS          22U
+#define MPOLL_BYTE_UUS         10U
+#define MPOLL_RX_MARGIN_UUS   100U   /* RX is on this long before the first preamble */
+#define MPOLL_TAIL_UUS        700U   /* window kept open after the last response is due */
+#define MPOLL_CLEAR_MASK  (DWT_INT_TXFRS_BIT_MASK | SYS_STATUS_ALL_RX_GOOD | \
+                           SYS_STATUS_ALL_RX_TO | SYS_STATUS_ALL_RX_ERR)
+
+int uwb_mpoll_exchange(uint16_t my_addr, const uint16_t *addr, uint8_t n,
+                       uint16_t gap_us, struct mpoll_resp out[])
 {
-    dwt_setinterrupt(INT_RX_PHASE, 0, DWT_ENABLE_INT_ONLY);
-
-    pos_poll_msg[ALL_MSG_SN_IDX]    = frame_seq_nb;
-    pos_poll_msg[UWB_WAVE_POS_ANCHOR_ID_IDX] = aid;
-    dwt_writetxdata(sizeof(pos_poll_msg), pos_poll_msg, 0);
-    dwt_writetxfctrl(sizeof(pos_poll_msg) + FCS_LEN, 0, 1);
-    int tx_rc = dwt_starttx(DWT_START_TX_IMMEDIATE | DWT_RESPONSE_EXPECTED);
-    frame_seq_nb++;
-
-    if (tx_rc != DWT_SUCCESS) {
-        dwt_writesysstatuslo(SYS_STATUS_ALL_RX_TO | SYS_STATUS_ALL_RX_ERR);
-        return false;
+    if (addr == NULL || out == NULL || n == 0 || n > MPOLL_MAX) {
+        return -EINVAL;
+    }
+    for (uint8_t i = 0; i < n; i++) {
+        out[i].ok      = false;
+        out[i].range_m = 0.0f;
+    }
+    if (gap_us < MPOLL_GAP_US_MIN) {
+        gap_us = MPOLL_GAP_US_MIN;
+    } else if (gap_us > MPOLL_GAP_US_MAX) {
+        gap_us = MPOLL_GAP_US_MAX;
     }
 
-    irq_evt_t evt = wait_event(K_MSEC(20));
+    uint16_t delays[MPOLL_MAX];
+    struct uwb_anchor_slot slots[MPOLL_MAX];
 
-    if (evt != EVT_RXFCG) {
-        dwt_writesysstatuslo(SYS_STATUS_ALL_RX_TO | SYS_STATUS_ALL_RX_ERR);
-        return false;
+    mpoll_delays(gap_us, n, delays);
+    for (uint8_t i = 0; i < n; i++) {
+        slots[i].addr     = addr[i];
+        slots[i].delay_us = delays[i];   /* interpreted in uus (spec) */
     }
 
-    uint16_t flen = dwt_getframelength();
-    if (flen < POS_RESP_LEN_MIN || flen > RX_BUF_LEN) {
-        dwt_writesysstatuslo(DWT_INT_RXFCG_BIT_MASK);
-        return false;
-    }
-    dwt_readrxdata(rx_buf, flen, 0);
-    dwt_writesysstatuslo(DWT_INT_RXFCG_BIT_MASK);
+    uint8_t poll[UWB_FRAME_LEN_MPOL(MPOLL_MAX)];
+    int plen = uwb_frame_multipoll_build(poll, sizeof(poll), my_addr, slots, n, 0u);
 
-    rx_buf[ALL_MSG_SN_IDX] = 0;
-    if (memcmp(rx_buf, pos_resp_ref, ALL_MSG_COMMON_LEN) != 0) {
-        return false;
+    if (plen < 0) {
+        return plen;
     }
-    if (rx_buf[UWB_WAVE_POS_ANCHOR_ID_IDX] != aid) {
-        return false;   /* response from a different anchor */
+    uwb_frame_set_seq_num(poll, frame_seq_nb++);
+
+    /* RX must be ON before the first response's preamble starts, measured
+     * from the poll's RMARKER: the response preamble begins
+     * BASE - SHR after it, and the poll's own tail (PHR + payload + FCS)
+     * still has to go out. dwt_setrxaftertxdelay() counts from the END of the
+     * poll, so: BASE - SHR - tail - margin. For n = 4 (31 B + FCS) that is
+     * 1000 - 262 - 352 - 100 = 286 uus. */
+    uint32_t poll_tail_uus = (uint32_t)(plen + FCS_LEN) * MPOLL_BYTE_UUS + MPOLL_PHR_UUS;
+    uint32_t rx_delay_uus  = MPOLL_BASE_UUS - MPOLL_RESP_SHR_UUS - poll_tail_uus -
+                             MPOLL_RX_MARGIN_UUS;
+
+    /* Window: until the last response is due plus a tail, measured from the
+     * poll TX; the poll itself is ~0.4 ms. 1 uus = 1.0256 us. */
+    uint32_t win_ms = ((uint32_t)delays[n - 1] + MPOLL_TAIL_UUS + 400U) * 1026U / 1000000U + 3U;
+
+    dwt_forcetrxoff();
+    dwt_writesysstatuslo(MPOLL_CLEAR_MASK);
+    dwt_setrxtimeout(0);
+    dwt_setpreambledetecttimeout(0);
+    dwt_setrxaftertxdelay(rx_delay_uus);
+    dwt_setinterrupt(INT_RX_PHASE | DWT_INT_TXFRS_BIT_MASK, 0, DWT_ENABLE_INT_ONLY);
+    dwt_writetxdata((uint16_t)plen, poll, 0);
+    dwt_writetxfctrl((uint16_t)(plen + FCS_LEN), 0, 1);
+
+    k_sem_reset(&irq_sem);
+    mp_ncap    = 0;
+    mp_max     = n;
+    mp_my_addr = my_addr;
+    mp_tx_done = false;
+    mp_window  = true;
+
+    int ret;
+
+    if (dwt_starttx(DWT_START_TX_IMMEDIATE | DWT_RESPONSE_EXPECTED) != DWT_SUCCESS) {
+        mp_window = false;
+        ret = -EIO;
+        goto restore;
+    }
+
+    /* Same entry as wait_event(): enable the line, then service an edge that
+     * fired while it was masked. From here the ISR owns the radio until the
+     * window is closed below. */
+    port_EnableEXT_IRQ();
+    if (port_CheckEXT_IRQ()) {
+        process_deca_irq();
+    }
+
+    int64_t t_end = k_uptime_get() + win_ms;
+
+    while (mp_ncap < n) {
+        int64_t rem = t_end - k_uptime_get();
+
+        if (rem <= 0 || k_sem_take(&irq_sem, K_MSEC(rem)) != 0) {
+            break;
+        }
+    }
+
+    /* Close the window: mask the line first (no ISR can run after this on a
+     * single core), then stop the radio, then let the thread read the
+     * captures. The compiler barrier keeps those reads after the mask. */
+    port_DisableEXT_IRQ();
+    mp_window = false;
+    dwt_forcetrxoff();
+    dwt_writesysstatuslo(MPOLL_CLEAR_MASK);
+    __asm__ volatile("" ::: "memory");
+
+    if (!mp_tx_done) {
+        ret = -EIO;
+        goto restore;
     }
 
     uint32_t poll_tx_ts = dwt_readtxtimestamplo32();
-    uint32_t resp_rx_ts = dwt_readrxtimestamplo32();
-    double clock_offset_ratio =
-        ((double)dwt_readclockoffset()) / (uint32_t)(1 << 26);
-    uint32_t poll_rx_ts = get_ts_4b(&rx_buf[UWB_WAVE_POS_POLL_RX_TS_IDX]);
-    uint32_t resp_tx_ts = get_ts_4b(&rx_buf[UWB_WAVE_POS_RESP_TX_TS_IDX]);
+    uint8_t  ncap       = mp_ncap;
+    int      answered   = 0;
 
-    int32_t rtd_init = (int32_t)(resp_rx_ts - poll_tx_ts);
-    int32_t rtd_resp = (int32_t)(resp_tx_ts - poll_rx_ts);
+    for (uint8_t c = 0; c < ncap && c < MPOLL_MAX; c++) {
+        const struct mp_capture *cap = &mp_cap[c];
+        uint16_t src, dest, quality;
+        uint32_t poll_rx_lo32, resp_tx_lo32;
 
-    double tof = ((rtd_init - rtd_resp * (1 - clock_offset_ratio)) / 2.0)
-                 * DWT_TIME_UNITS;
-    *range_m = (float)(tof * SPEED_OF_LIGHT);
+        if (twr_resp_parse(cap->data, cap->len, &src, &dest, &poll_rx_lo32,
+                           &resp_tx_lo32, &quality) != 0 || dest != my_addr) {
+            continue;
+        }
+        for (uint8_t i = 0; i < n; i++) {
+            if (addr[i] == src && !out[i].ok) {
+                out[i].range_m = mpoll_range_m(poll_tx_ts, cap->rx_ts_lo32,
+                                               poll_rx_lo32, resp_tx_lo32,
+                                               cap->clk_off);
+                out[i].ok = true;
+                answered++;
+                break;
+            }
+        }
+    }
+    ret = answered;
 
-    memcpy(ax, &rx_buf[UWB_WAVE_POS_ANCHOR_X_IDX], sizeof(float));
-    memcpy(ay, &rx_buf[UWB_WAVE_POS_ANCHOR_Y_IDX], sizeof(float));
-    return true;
+restore:
+    /* uwb_radio_owner PHY-state contract: leave the timing registers as the
+     * rest of the runner expects them. */
+    dwt_setrxaftertxdelay(POLL_TX_TO_RESP_RX_DLY_UUS);
+    dwt_setrxtimeout(RESP_RX_TIMEOUT_UUS);
+    dwt_setpreambledetecttimeout(PRE_TIMEOUT);
+    /* TXFRS out of the mask again (see wait_event() users that poll it). */
+    dwt_setinterrupt(INT_RX_PHASE, 0, DWT_ENABLE_INT_ONLY);
+    return ret;
 }
 
 /* Format a metre value as a signed "x.xx" string (centimetre resolution),
@@ -297,35 +459,138 @@ bool pos_last_get(float *x, float *y)
     return true;
 }
 
-void position_publish(const struct pos_result *pos, uint8_t n_anchors,
-                      uint16_t src_addr)
+/* ---- Multi-poll statistics and runtime knobs --------------------------- */
+static struct mpoll_stats mp_stats;
+static struct k_spinlock  mp_lock;
+static volatile uint16_t  mp_gap_us = MPOLL_GAP_US_DEFAULT;
+static volatile bool      mp_raw;
+static uint16_t           pos7_fix_cnt;
+
+bool uwb_mpoll_raw_get(void) { return mp_raw; }
+void uwb_mpoll_raw_set(bool on) { mp_raw = on; }
+uint16_t uwb_mpoll_gap_get(void) { return mp_gap_us; }
+
+int uwb_mpoll_gap_set(uint16_t us)
 {
-    char xs[16], ys[16];
+    if (us < MPOLL_GAP_US_MIN || us > MPOLL_GAP_US_MAX) {
+        return -ERANGE;
+    }
+    mp_gap_us = us;
+    return 0;
+}
 
-    last_pos_x     = pos->x;
-    last_pos_y     = pos->y;
-    last_pos_valid = true;
+const struct mpoll_stats *uwb_mpoll_stats(void) { return &mp_stats; }
 
-    /* The BLE console line stays alongside the UWB frame. It is the only
-     * independent check that the tag solved what the gateway received, and
-     * during bring-up that is worth one twr_log() call. */
-    fmt_coord(xs, sizeof(xs), pos->x);
-    fmt_coord(ys, sizeof(ys), pos->y);
-    twr_log("P:%s,%s\n", xs, ys);
+void uwb_mpoll_stats_get(struct mpoll_stats *out)
+{
+    k_spinlock_key_t k = k_spin_lock(&mp_lock);
 
-    uint8_t buf[UWB_FRAME_LEN_POS];
-    int len = uwb_frame_pos_build(buf, sizeof(buf), src_addr,
-                                  pos->x, pos->y, pos->residual_m,
-                                  n_anchors, batt_soc_cached());
+    *out = mp_stats;
+    k_spin_unlock(&mp_lock, k);
+}
+
+void uwb_mpoll_stats_reset(void)
+{
+    k_spinlock_key_t k = k_spin_lock(&mp_lock);
+
+    mpoll_stats_reset(&mp_stats);
+    k_spin_unlock(&mp_lock, k);
+}
+
+void uwb_mpoll_note(uint8_t n_polled, uint8_t ok_mask)
+{
+    k_spinlock_key_t k = k_spin_lock(&mp_lock);
+
+    mpoll_stats_note(&mp_stats, n_polled, ok_mask);
+    k_spin_unlock(&mp_lock, k);
+}
+
+void uwb_mpoll_note_solve(uint32_t us)
+{
+    k_spinlock_key_t k = k_spin_lock(&mp_lock);
+
+    mpoll_stats_solve(&mp_stats, us);
+    k_spin_unlock(&mp_lock, k);
+}
+
+/* Metres -> signed millimetres, rounded half away from zero; NaN/huge -> 0. */
+static int32_t m_to_mm(float v)
+{
+    if (!(v > -2000000.0f && v < 2000000.0f)) {
+        return 0;
+    }
+    v *= 1000.0f;
+    return (int32_t)(v < 0.0f ? v - 0.5f : v + 0.5f);
+}
+
+void position_publish7(const struct pos_result *pos, const uint16_t used[MPOLL_MAX],
+                       const uint16_t range_mm[MPOLL_MAX], uint8_t n_used,
+                       uint16_t src_addr, uint8_t flags, const struct uwb_dl *dl)
+{
+    struct twr_pos p;
+    uint16_t dest;
+
+    if (used == NULL || dl == NULL || n_used == 0 || n_used > MPOLL_MAX ||
+        (pos == NULL && range_mm == NULL)) {
+        return;
+    }
+
+    memset(&p, 0, sizeof(p));
+    p.fix_cnt  = pos7_fix_cnt++;
+    p.batt     = batt_soc_cached();
+    p.flags    = flags & (TWR_POS_F_MOVING | TWR_POS_F_ALERT);
+    p.moving_p = (uint16_t)(dl->moving_sf * 2u);   /* 100 ms units */
+    p.static_p = (uint16_t)(dl->static_sf * 2u);
+    p.act_seq  = dl->act_seq;
+    for (int i = 0; i < 4; i++) {
+        p.anchors[i] = (i < n_used) ? used[i] : 0xFFFFu;
+    }
+
+    if (pos != NULL) {
+        char xs[16], ys[16];
+        float res_mm = pos->residual_m * 1000.0f;
+
+        last_pos_x     = pos->x;
+        last_pos_y     = pos->y;
+        last_pos_valid = true;
+
+        p.u.fix.x_mm   = m_to_mm(pos->x);
+        p.u.fix.y_mm   = m_to_mm(pos->y);
+        p.u.fix.res_mm = (res_mm > 0.0f && res_mm < 65535.0f)
+                       ? (uint16_t)(res_mm + 0.5f) : (res_mm >= 65535.0f ? 65535u : 0u);
+        dest = used[0];
+
+        /* The BLE console line stays alongside the UWB frame: the only
+         * independent check that the tag solved what the gateway received. */
+        fmt_coord(xs, sizeof(xs), pos->x);
+        fmt_coord(ys, sizeof(ys), pos->y);
+        twr_log("P:%s,%s\n", xs, ys);
+    } else {
+        p.flags |= TWR_POS_F_RAW;
+        dest = used[0];
+        for (int i = 0; i < 4; i++) {
+            p.u.raw.range_mm[i] = (i < n_used) ? range_mm[i] : MPOLL_RANGE_NONE;
+        }
+        for (int i = 0; i < n_used; i++) {
+            if (range_mm[i] != MPOLL_RANGE_NONE) {
+                dest = used[i];   /* first anchor that answered */
+                break;
+            }
+        }
+        twr_log("P:RAW\n");
+    }
+
+    uint8_t buf[TWR_POS_LEN];
+    int len = twr_pos_build(buf, sizeof(buf), src_addr, dest, &p);
+
     if (len < 0) {
         return;
     }
 
-    /* Force IDLE before this TX: the last anchor exchange of the sweep can
-     * time out at the kernel level with no DW3000 event, leaving the PHY in
-     * an unknown state, and an immediate-TX command is not honoured from
-     * non-IDLE. Nothing has been transmitted or received yet at this point,
-     * so there is no new abort here for dwt_writesysstatuslo() to clear. */
+    /* Force IDLE before this TX: the multi-poll exchange can end with the PHY
+     * in an unknown state, and an immediate-TX command is not honoured from
+     * non-IDLE. Nothing has been transmitted or received since, so there is no
+     * new abort here for dwt_writesysstatuslo() to clear. */
     dwt_forcetrxoff();
 
     uwb_frame_set_seq_num(buf, frame_seq_nb++);
@@ -342,10 +607,8 @@ void position_publish(const struct pos_result *pos, uint8_t n_anchors,
     /* Bounded poll for TXFRS rather than wait_event(): that helper opens with
      * k_sem_reset() and closes with a global port_DisableEXT_IRQ(), which is
      * destructive to the runner's own RX arming (see src/uwb_radio_owner.h).
-     * Polling the status register touches no shared IRQ state. The frame is
-     * ~1.3 ms of airtime; 30 iterations at 100 us each is ~3 ms, leaving
-     * headroom against T_SLOT_MS=24 while still catching a stuck radio well
-     * short of the next tag's slot. */
+     * The frame is ~1.3 ms of airtime; 30 iterations at 100 us each is ~3 ms,
+     * leaving headroom against the T_SLOT_MS=8 multi-poll slot. */
     for (int i = 0; i < 30; i++) {
         if (dwt_readsysstatuslo() & DWT_INT_TXFRS_BIT_MASK) {
             dwt_writesysstatuslo(DWT_INT_TXFRS_BIT_MASK);
@@ -359,11 +622,11 @@ void position_publish(const struct pos_result *pos, uint8_t n_anchors,
 
 /*
  * Transmit one TDoA BLINK (0xF0). Same transmit sequence as
- * position_publish() above -- deliberately, so the two share the forced-IDLE
+ * position_publish7() above -- deliberately, so the two share the forced-IDLE
  * entry, the shared frame_seq_nb, and the bounded TXFRS poll rather than
  * growing a second, subtly different TX path. Call from the runner thread
  * only, inside its own CFP slot: no uwb_radio_owner claim, exactly like
- * position_publish().
+ * position_publish7().
  *
  * blink_seq is a plain per-tag counter that wraps at 256. The gateway's
  * collector keys groups on (tag_addr, blink_seq) with a 150 ms window, far
@@ -412,7 +675,7 @@ void blink_publish(uint16_t src_addr, bool alert_pending, bool moving,
         return;
     }
 
-    /* Force IDLE before this TX, for the reason position_publish() states:
+    /* Force IDLE before this TX, for the reason position_publish7() states:
      * an immediate-TX command is not honoured from a non-IDLE PHY. Also the
      * pre-arm step a delayed TX needs -- see the function comment above. */
     dwt_forcetrxoff();
@@ -434,7 +697,7 @@ void blink_publish(uint16_t src_addr, bool alert_pending, bool moving,
     }
 
     /* The fixed 30 * 100 us = 3 ms bound below is sized for an IMMEDIATE
-     * TX's own airtime (~1.3 ms) -- position_publish()'s comment on the same
+     * TX's own airtime (~1.3 ms) -- position_publish7()'s comment on the same
      * shape explains why a bounded poll is used at all instead of
      * wait_event(). A delayed BLINK can legitimately not fire for most of a
      * superframe (up to ~146 ms at the last slot, per
@@ -514,7 +777,7 @@ static void ss_twr_fn(void *p1, void *p2, void *p3)
         twr_log("CAL REQUIRED\n");
     }
 
-    /* One-time DW3000 setup for production ranging (do_one_range_anchor(),
+    /* One-time DW3000 setup for production ranging (uwb_mpoll_exchange(),
      * driven by uwb_net_runner.c's own thread) and, in the calibration
      * image, for cal_run.c's polling-based exchanges -- neither depends on
      * this thread running any further. See

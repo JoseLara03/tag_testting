@@ -50,11 +50,46 @@ static bool led_show_alert(void)
     return true;
 }
 
+/* Identify (CONFIG_SET action): blue at 4 Hz until a deadline. Written from the
+ * runner thread, read here; a single word, so no lock. 0 = not identifying. */
+#define IDENTIFY_HALF_MS 125U
+static volatile uint32_t identify_until_ms;
+
+void tag_ui_identify(uint32_t duration_ms)
+{
+    uint32_t until = k_uptime_get_32() + duration_ms;
+
+    identify_until_ms = (until == 0U) ? 1U : until;   /* 0 means off */
+}
+
+static bool identify_active(void)
+{
+    uint32_t until = identify_until_ms;
+
+    if (until == 0U) {
+        return false;
+    }
+    if ((int32_t)(until - k_uptime_get_32()) <= 0) {
+        identify_until_ms = 0U;
+        return false;
+    }
+    return true;
+}
+
 static void led_idle(void)
 {
-    if (!led_show_alert()) {
-        LED_OFF();
+    if (led_show_alert()) {
+        return;                     /* HELP red pattern wins */
     }
+    if (identify_active()) {
+        if (((k_uptime_get_32() / IDENTIFY_HALF_MS) % 2) == 0) {
+            led_set(0, 0, 10);
+        } else {
+            LED_OFF();
+        }
+        return;
+    }
+    LED_OFF();
 }
 
 /* Current draw is measured directly by the PMIC and needs no battery model,
@@ -161,7 +196,8 @@ static void ui_fn(void *p1, void *p2, void *p3)
          * A lone release edge here (e.g. left over from a prior gesture)
          * is not the start of anything and is discarded. */
         led_idle();
-        if (k_msgq_get(&press_q, &ev1, K_MSEC(BLINK_MS)) != 0) {
+        if (k_msgq_get(&press_q, &ev1,
+                       K_MSEC(identify_active() ? IDENTIFY_HALF_MS : BLINK_MS)) != 0) {
             continue;
         }
         if (!ev1.pressed) {

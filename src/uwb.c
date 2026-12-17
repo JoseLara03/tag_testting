@@ -67,6 +67,12 @@ int uwb_init(int max_retries)
 
         dwt_configuretxrf(&txconfig_options);
 
+        /* CIA diagnostics: without this every ipatov* diagnostic register
+         * reads zero, and run_discovery() cannot derive the RX level of each
+         * anchor's ABCN. Must come after dwt_configure(). dw_wake() in
+         * uwb_net_runner.c re-applies it after a sleep, like the LNA mode. */
+        dwt_configciadiag(DW_CIA_DIAG_LOG_ALL);
+
         /* LNA only. This board fits an external receive amplifier and no PA,
          * so DWT_PA_ENABLE would configure a DW3000 GPIO to drive a part that
          * is not on the PCB -- a hardware fact, confirmed by the maintainer,

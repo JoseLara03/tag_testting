@@ -148,14 +148,10 @@ uwb_tier_t uwb_net_tier_filter(struct uwb_net_ctx *c, bool moving, uint32_t now_
         return c->filt_tier;
     }
 
-    /* Demotions are held. Signed differences so the ms clock may wrap. */
-    if (c->filt_tier == UWB_TIER_FAST) {
-        if ((int32_t)(now_ms - c->last_active_ms) >= (int32_t)UWB_TIER_HOLD_FAST_MS) {
-            c->filt_tier     = UWB_TIER_SLOW;
-            c->tier_since_ms = now_ms;
-        }
-    } else if (c->filt_tier == UWB_TIER_SLOW) {
-        if ((int32_t)(now_ms - c->tier_since_ms) >= (int32_t)UWB_TIER_HOLD_SLOW_MS) {
+    /* The demotion is held. Signed difference so the ms clock may wrap. Two
+     * states only: FAST (moving) and IDLE (static); SLOW is never emitted. */
+    if (c->filt_tier != UWB_TIER_IDLE) {
+        if ((int32_t)(now_ms - c->last_active_ms) >= (int32_t)UWB_STATIC_HOLD_MS) {
             c->filt_tier     = UWB_TIER_IDLE;
             c->tier_since_ms = now_ms;
         }
@@ -171,6 +167,7 @@ void uwb_net_init(struct uwb_net_ctx *c, const uint8_t eui[8])
     c->tier      = UWB_TIER_FAST;
     c->req_tier  = UWB_TIER_FAST;
     c->filt_tier = UWB_TIER_FAST;
+    uwb_dl_init(&c->dl);
 }
 
 static uint32_t uwb_net_handle_core(struct uwb_net_ctx *c, const struct uwb_net_event *ev);
@@ -242,6 +239,14 @@ static uint32_t uwb_net_handle_core(struct uwb_net_ctx *c, const struct uwb_net_
     if (ev->kind == UWB_EV_MOTION) {
         c->req_tier = (uwb_tier_t)ev->req_tier;
         c->tier     = (uwb_tier_t)ev->req_tier;
+        return UWB_ACT_NONE;
+    }
+
+    /* A valid CONFIG_SET addressed to us proves the gateway still holds the
+     * seat (it only sends one to a live seat), so it is the ack a BLINK-mode
+     * KEEPALIVE otherwise lacks: restart the forced-rejoin count. */
+    if (ev->kind == UWB_EV_CONFIG) {
+        c->blink_ka_cycles = 0;
         return UWB_ACT_NONE;
     }
 

@@ -6,6 +6,8 @@
 #include <zephyr/kernel.h>
 #include "uwb_net_runner.h"   /* uwb_net_set_tier, uwb_tier_t */
 #include "pos_solver.h"
+#include "mpoll_core.h"
+#include "uwb_dl.h"
 
 /* Start the interrupt-driven SS-TWR initiator (spawns ranging + BLE threads).
  * Call after uwb_init() has configured the DW3000 PHY. */
@@ -25,21 +27,66 @@ typedef enum {
  * NOT safe to call concurrently from multiple threads. */
 irq_evt_t wait_event(k_timeout_t timeout);
 
-/* Run a single addressed SS-TWR exchange against anchor `aid`.
- * On a valid response, writes range (m), anchor x/y (m), returns true.
- * Returns false on timeout, RX error, bad frame, or anchor-id mismatch. */
-bool do_one_range_anchor(uint8_t aid, float *range_m, float *ax, float *ay);
+/* SYS_STATUS snapshot the ISR saw when the last good frame arrived
+ * (dwt_cb_data_t.status, taken BEFORE dwt_isr() clears the RX-good bits, so it
+ * is the only place CIADONE is still visible). Valid right after a wait_event()
+ * that returned EVT_RXFCG, until the next RX. */
+uint32_t uwb_last_rx_status(void);
 
-/* Report a solved fix: logs the BLE "P:x,y" line and transmits a 0xEA POS frame
- * to the gateway. Call from the runner thread only, inside its own CFP slot —
- * it transmits on the DW3000 without taking a uwb_radio_owner claim, because
- * the runner already owns the radio there. */
-void position_publish(const struct pos_result *pos, uint8_t n_anchors,
-                      uint16_t src_addr);
+/* One multi-poll exchange: a single MPOL (0xE3) addressed to the `n` anchors in
+ * `addr[]` (1..MPOLL_MAX, in poll order), each asked to answer at the delay
+ * mpoll_delays() gives its index with `gap_us` between responses. Captures up
+ * to `n` RESP7 (0xF4) frames in the RX callback (ISR context, immediate RX
+ * re-arm) and computes one SS-TWR range per anchor that answered.
+ *
+ * out[0..n-1]: ok=false/range 0 for an anchor that stayed silent. Returns the
+ * number that answered, or -errno (-EINVAL bad argument, -EIO the poll could
+ * not be sent). Restores the RX timing registers to their pre-exchange values
+ * on every exit (uwb_radio_owner PHY-state contract). Runner thread only,
+ * inside the tag's own slot, no uwb_radio_owner claim. */
+struct mpoll_resp { bool ok; float range_m; };
+int uwb_mpoll_exchange(uint16_t my_addr, const uint16_t *addr, uint8_t n,
+                       uint16_t gap_us, struct mpoll_resp out[]);
+
+/* Report a fix as a POS7 (0xF3) frame to the reporting anchor, and log the BLE
+ * "P:x,y" line. Call from the runner thread only, inside its own CFP slot --
+ * it transmits on the DW3000 without a uwb_radio_owner claim, because the
+ * runner already owns the radio there.
+ *
+ * pos != NULL: normal fix, used[0..n_used-1] = the anchors that answered, in
+ *   poll order (range_mm is ignored). dest = used[0].
+ * pos == NULL: RAW (twr_pos RAW flag, no solve): used[0..n_used-1] = the
+ *   POLLED list in poll order and range_mm[i] its range in mm
+ *   (mpoll_range_to_mm(), MPOLL_RANGE_NONE for an anchor that stayed silent),
+ *   so range_mm[] stays index-aligned with anchors[] as the wire format
+ *   requires. dest = the first anchor that answered.
+ * flags: TWR_POS_F_MOVING / TWR_POS_F_ALERT from the runner (RAW is added here).
+ * dl: the tag's applied periods and act_seq. */
+void position_publish7(const struct pos_result *pos, const uint16_t used[MPOLL_MAX],
+                       const uint16_t range_mm[MPOLL_MAX], uint8_t n_used,
+                       uint16_t src_addr, uint8_t flags, const struct uwb_dl *dl);
+
+/* ---- Multi-poll runtime knobs and statistics (NUS `mp` commands) ----
+ * Not persistent. Written by the runner thread, read/changed from the BT RX
+ * thread: the statistics are guarded by a spinlock (copy / reset / note), the
+ * gap and RAW flag are single aligned loads/stores. */
+bool     uwb_mpoll_raw_get(void);
+void     uwb_mpoll_raw_set(bool on);
+uint16_t uwb_mpoll_gap_get(void);
+int      uwb_mpoll_gap_set(uint16_t us);   /* -ERANGE outside MPOLL_GAP_US_MIN..MAX */
+/* Pointer to the live statistics (plan API); read it only for a quick look. */
+const struct mpoll_stats *uwb_mpoll_stats(void);
+/* Consistent snapshot, safe from any thread. */
+void     uwb_mpoll_stats_get(struct mpoll_stats *out);
+void     uwb_mpoll_stats_reset(void);
+/* Runner thread: one exchange (bit i of ok_mask = index i answered) and one
+ * pos_solve() duration in microseconds. */
+void     uwb_mpoll_note(uint8_t n_polled, uint8_t ok_mask);
+void     uwb_mpoll_note_solve(uint32_t us);
 
 /* Transmit one TDoA BLINK (0xF0) with the tag's granted short address -- the
  * same address its POS frames use, which is how the gateway resolves a stable
- * Tid from its seat table. Same call contract as position_publish(): runner
+ * Tid from its seat table. Same call contract as position_publish7(): runner
  * thread only, inside its own CFP slot, no uwb_radio_owner claim.
  *
  * tx_at: 0 sends immediately (DWT_START_TX_IMMEDIATE); nonzero arms a
@@ -60,7 +107,7 @@ void position_publish(const struct pos_result *pos, uint8_t n_anchors,
 void blink_publish(uint16_t src_addr, bool alert_pending, bool moving,
                    uint32_t tx_at);
 
-/* Last position cached by position_publish(), for the alert frame's last_x/
+/* Last position cached by position_publish7(), for the alert frame's last_x/
  * last_y. Returns false (leaving the pointed-to x and y untouched) when there
  * has never been a fix -- the caller sends NaN in that case. */
 bool pos_last_get(float *x, float *y);
@@ -76,9 +123,9 @@ void uwb_set_moving(bool moving);
  * mark. Calibration no longer runs on this thread (see
  * src/cal_run.c and docs/superpowers/specs/2026-08-20-cal-image-rewrite-design.md).
  * After that rewrite, ss_twr_fn() does one-time DW3000 setup and then blocks
- * forever on k_sleep(K_FOREVER) -- it never calls do_one_range_anchor() itself.
+ * forever on k_sleep(K_FOREVER) -- it never ranges itself.
  * So this high-water mark covers only that one-time setup path, on a thread
- * that then sleeps forever; it does NOT cover do_one_range_anchor()'s call
+ * that then sleeps forever; it does NOT cover the ranging call
  * chain, which runs on the runner thread in src/uwb_net_runner.c instead.
  * That thread currently has no equivalent `stack`-style diagnostic. Requires
  * CONFIG_INIT_STACKS; returns 0 when unavailable. Read over NUS with `stack`. */

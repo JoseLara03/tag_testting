@@ -97,6 +97,112 @@ static void cmd_tier(const char *arg)
 	ble_log_send(msg);
 }
 
+/* Multi-poll diagnostics (not persistent). Every reply line is <= 19 chars +
+ * NUL for the NUS limit:
+ *   "mp"            -> "MP<i> <ok>/<miss>" per index, then "SOL <n>" and
+ *                      "us <min>/<mean>/<max>" (pos_solve() time)
+ *   "mp rst"        -> clear the statistics
+ *   "mp gap <us>"   -> gap between responses (MPOLL_GAP_US_MIN..MAX)
+ *   "mp raw on|off" -> publish unsolved ranges (RAW POS7) */
+static uint32_t cap_u(uint32_t v, uint32_t max)
+{
+	return v > max ? max : v;
+}
+
+static bool cmd_mp(const char *buf)
+{
+	char msg[24];
+
+	if (strcmp(buf, "mp") == 0) {
+		static struct mpoll_stats s;   /* BT RX thread only; keeps the stack small */
+
+		uwb_mpoll_stats_get(&s);
+		for (unsigned i = 0; i < MPOLL_MAX; i++) {
+			snprintf(msg, sizeof(msg), "MP%u %u/%u\n", i,
+				 (unsigned)cap_u(s.ok[i], 999999u),
+				 (unsigned)cap_u(s.miss[i], 999999u));
+			ble_log_send(msg);
+		}
+		if (s.solve_n == 0) {
+			ble_log_send("SOL 0\n");
+		} else {
+			/* Two lines: "SOL <n> <min>/<mean>/<max>" would not fit 20 B. */
+			snprintf(msg, sizeof(msg), "SOL %u\n",
+				 (unsigned)cap_u(s.solve_n, 999999u));
+			ble_log_send(msg);
+			snprintf(msg, sizeof(msg), "us %u/%u/%u\n",
+				 (unsigned)cap_u(s.solve_min_us, 9999u),
+				 (unsigned)cap_u((uint32_t)(s.solve_sum_us / s.solve_n), 9999u),
+				 (unsigned)cap_u(s.solve_max_us, 9999u));
+			ble_log_send(msg);
+		}
+		return true;
+	}
+	if (strcmp(buf, "mp rst") == 0) {
+		uwb_mpoll_stats_reset();
+		ble_log_send("MP rst\n");
+		return true;
+	}
+	if (strncmp(buf, "mp gap ", 7) == 0) {
+		const char *p = buf + 7;
+		uint32_t v;
+
+		if (!parse_u32(&p, &v) || *p != '\0' || v > 0xFFFFu ||
+		    uwb_mpoll_gap_set((uint16_t)v) != 0) {
+			snprintf(msg, sizeof(msg), "MP gap %u-%u\n",
+				 (unsigned)MPOLL_GAP_US_MIN, (unsigned)MPOLL_GAP_US_MAX);
+			ble_log_send(msg);
+			return true;
+		}
+		snprintf(msg, sizeof(msg), "MP gap %u\n", (unsigned)v);
+		ble_log_send(msg);
+		return true;
+	}
+	if (strcmp(buf, "mp raw on") == 0 || strcmp(buf, "mp raw off") == 0) {
+		uwb_mpoll_raw_set(strcmp(buf, "mp raw on") == 0);
+		ble_log_send(uwb_mpoll_raw_get() ? "MP raw on\n" : "MP raw off\n");
+		return true;
+	}
+	return false;
+}
+
+/* Superframe-sync / passive-discovery diagnostics. Every line <= 19 chars +
+ * NUL for the NUS limit:
+ *   "ab"     -> "SY <addr hex> h<hop>" (source; "SY none"), "OF <offset us>",
+ *               "AB <in table> <heard last round>", "RX <ABCN received>"
+ *   "ab rst" -> clear the RX counter */
+static bool cmd_ab(const char *buf)
+{
+	char msg[24];
+
+	if (strcmp(buf, "ab rst") == 0) {
+		uwb_net_runner_ab_reset();
+		ble_log_send("AB rst\n");
+		return true;
+	}
+	if (strcmp(buf, "ab") != 0) {
+		return false;
+	}
+
+	struct uwb_ab_stats s;
+
+	uwb_net_runner_ab_get(&s);
+	if (s.src_valid) {
+		snprintf(msg, sizeof(msg), "SY %04X h%u\n", (unsigned)s.src_addr,
+			 (unsigned)(s.src_hop > 9u ? 9u : s.src_hop));
+	} else {
+		snprintf(msg, sizeof(msg), "SY none\n");
+	}
+	ble_log_send(msg);
+	snprintf(msg, sizeof(msg), "OF %u\n", (unsigned)cap_u(s.offset_us, 999999u));
+	ble_log_send(msg);
+	snprintf(msg, sizeof(msg), "AB %u %u\n", (unsigned)s.tab_n, (unsigned)s.heard);
+	ble_log_send(msg);
+	snprintf(msg, sizeof(msg), "RX %u\n", (unsigned)cap_u(s.rx_total, 999999u));
+	ble_log_send(msg);
+	return true;
+}
+
 static void tag_cmd_on_rx(const uint8_t *data, uint16_t len)
 {
 	char buf[24];
@@ -233,6 +339,20 @@ static void tag_cmd_on_rx(const uint8_t *data, uint16_t len)
 		return;
 	}
 
+	if (strncmp(buf, "ab", 2) == 0 && (buf[2] == '\0' || buf[2] == ' ')) {
+		if (!cmd_ab(buf)) {
+			ble_log_send("AB ?\n");
+		}
+		return;
+	}
+
+	if (strncmp(buf, "mp", 2) == 0 && (buf[2] == '\0' || buf[2] == ' ')) {
+		if (!cmd_mp(buf)) {
+			ble_log_send("MP ?\n");
+		}
+		return;
+	}
+
 	if (strncmp(buf, "pwr", 3) == 0) {
 		if (strcmp(buf, "pwr sleep on") == 0) {
 			uwb_radio_set_sleep_enabled(true);
@@ -296,6 +416,16 @@ static void tag_cmd_on_rx(const uint8_t *data, uint16_t len)
 				arg++;
 			}
 			cmd_tier(arg);
+		} else if (strcmp(buf, "pwr dl") == 0) {
+			uint32_t rx = 0, skip = 0, bad = 0;
+			char msg[32];
+
+			uwb_net_runner_dl_get(&rx, &skip, &bad);
+			snprintf(msg, sizeof(msg), "DL rx %u sk %u bd %u\n",
+				 (unsigned)(rx > 9999u ? 9999u : rx),
+				 (unsigned)(skip > 9999u ? 9999u : skip),
+				 (unsigned)(bad > 9999u ? 9999u : bad));
+			ble_log_send(msg);
 		} else if (strcmp(buf, "pwr sched") == 0) {
 			uint32_t pq = 0, win = 0, skip = 0, miss = 0, ok = 0, mc = 0;
 

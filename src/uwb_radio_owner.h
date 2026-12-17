@@ -20,7 +20,7 @@
  * port_DisableEXT_IRQ()) between the runner and the calibration thread. The
  * calibration engine (src/cal_run.c) no longer calls wait_event() at all --
  * it polls SYS_STATUS_LO directly and never enables the DW3000 IRQ. That
- * sharing now applies only between the runner and do_one_range_anchor()
+ * sharing now applies only between the runner and uwb_mpoll_exchange()
  * (production ranging), not calibration -- but the PHY-state handover
  * contract above is still the real reason this module is needed.
  *

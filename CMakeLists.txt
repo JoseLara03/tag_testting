@@ -22,6 +22,10 @@ target_sources(app PRIVATE
     src/pos_cfg.c
     src/blink_cfg.c
     src/blink_frame.c
+    src/twr_frame.c
+    src/mpoll_core.c
+    src/anchor_tab.c
+    src/sf_sync.c
     src/uwb_ss_initiator.c
     src/tag_alert.c
     src/motion.c
@@ -39,6 +43,7 @@ target_sources(app PRIVATE
     src/beacon_track_core.c
     src/beacon_sched_core.c
     src/scan_backoff_core.c
+    src/uwb_dl.c
     src/wdt.c
     drivers/lis2hh12-pid/lis2hh12_reg.c
     platform/port.c
