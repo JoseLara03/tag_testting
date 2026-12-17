@@ -527,6 +527,20 @@ static int anchor_sweep(struct pos_meas *out, size_t max)
     return (int)n;
 }
 
+/* Anchors that answered the last exchange, whether or not their position is
+ * known: RAW publishes ranges only and needs no coordinates. */
+static uint8_t sweep_answered(void)
+{
+    uint8_t c = 0;
+
+    for (uint8_t i = 0; i < sweep_n_polled; i++) {
+        if (sweep_range_mm[i] != MPOLL_RANGE_NONE) {
+            c++;
+        }
+    }
+    return c;
+}
+
 /* POS7 flags from the runner's own state. */
 static uint8_t p7_flags(void)
 {
@@ -1321,9 +1335,21 @@ static void runner_fn(void *p1, void *p2, void *p3)
                         pos.x = fx;
                         pos.y = fy;
                     }
-                    position_publish7(&pos, sweep_used, NULL, (uint8_t)n,
+                    /* sweep_used[i] is index-aligned with meas[i] (both are
+                     * filled together in anchor_sweep()), so pos.dropped_idx
+                     * indexes it directly. List only the anchors the solve
+                     * kept. */
+                    uint16_t used[MPOLL_MAX];
+                    uint8_t  nu = 0;
+
+                    for (size_t i = 0; i < (size_t)n && i < MPOLL_MAX; i++) {
+                        if (i != (size_t)pos.dropped_idx) {
+                            used[nu++] = sweep_used[i];
+                        }
+                    }
+                    position_publish7(&pos, used, NULL, nu,
                                       ctx.short_addr, p7_flags(), &ctx.dl);
-                } else if (raw && n >= 3) {
+                } else if (raw && sweep_answered() >= 3) {
                     position_publish7(NULL, sweep_polled, sweep_range_mm,
                                       sweep_n_polled, ctx.short_addr,
                                       p7_flags(), &ctx.dl);

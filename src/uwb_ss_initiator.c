@@ -121,6 +121,7 @@ static volatile uint8_t    mp_ncap;
 static volatile uint8_t    mp_max;
 static volatile bool       mp_window;
 static volatile bool       mp_tx_done;
+static volatile uint16_t   mp_my_addr;   /* RESP7 dest accepted in the ISR */
 static volatile uint32_t   last_rx_status;
 
 uint32_t uwb_last_rx_status(void)
@@ -150,19 +151,31 @@ static void cb_rxok(const dwt_cb_data_t *d)
         /* Re-arm FIRST: the registers read below (RX timestamp, clock
          * offset, the data buffer) are not overwritten until the next frame's
          * RMARKER / PHR, at least one preamble (~260 us) away, while every SPI
-         * transaction spent before the re-arm eats the 60 us gap. After the
-         * last wanted frame the receiver is left idle. */
-        if (!(good && (uint8_t)(k + 1u) >= mp_max)) {
-            (void)dwt_rxenable(DWT_START_RX_IMMEDIATE);
-        }
+         * transaction spent before the re-arm eats the 60 us gap. Whether the
+         * frame is really a RESP7 for us is only known after the read, so the
+         * receiver is always re-armed here and switched off below once the
+         * last wanted frame has been captured. */
         if (good) {
             struct mp_capture *c = &mp_cap[k];
+            uint8_t len = (uint8_t)(flen - FCS_LEN);
 
-            c->rx_ts_lo32 = dwt_readrxtimestamplo32();
-            c->clk_off    = (int32_t)dwt_readclockoffset();
-            c->len        = (uint8_t)(flen - FCS_LEN);
-            dwt_readrxdata(c->data, c->len, 0);
-            mp_ncap = (uint8_t)(k + 1u);
+            (void)dwt_rxenable(DWT_START_RX_IMMEDIATE);
+            dwt_readrxdata(c->data, len, 0);
+            /* Byte compares only: type 0xF4 at [9], dest (LE) at [5..6]. A
+             * foreign frame must not use up a capture slot. */
+            if (c->data[9] == TWR_FRAME_TYPE_RESP &&
+                c->data[5] == (uint8_t)(mp_my_addr & 0xFFu) &&
+                c->data[6] == (uint8_t)(mp_my_addr >> 8)) {
+                c->rx_ts_lo32 = dwt_readrxtimestamplo32();
+                c->clk_off    = (int32_t)dwt_readclockoffset();
+                c->len        = len;
+                mp_ncap = (uint8_t)(k + 1u);
+                if ((uint8_t)(k + 1u) >= mp_max) {
+                    dwt_forcetrxoff();
+                }
+            }
+        } else if (k < mp_max) {
+            (void)dwt_rxenable(DWT_START_RX_IMMEDIATE);   /* wrong length: keep listening */
         }
         k_sem_give(&irq_sem);
         return;
@@ -326,6 +339,7 @@ int uwb_mpoll_exchange(uint16_t my_addr, const uint16_t *addr, uint8_t n,
     k_sem_reset(&irq_sem);
     mp_ncap    = 0;
     mp_max     = n;
+    mp_my_addr = my_addr;
     mp_tx_done = false;
     mp_window  = true;
 
