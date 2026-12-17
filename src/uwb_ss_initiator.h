@@ -6,6 +6,7 @@
 #include <zephyr/kernel.h>
 #include "uwb_net_runner.h"   /* uwb_net_set_tier, uwb_tier_t */
 #include "pos_solver.h"
+#include "mpoll_core.h"
 
 /* Start the interrupt-driven SS-TWR initiator (spawns ranging + BLE threads).
  * Call after uwb_init() has configured the DW3000 PHY. */
@@ -25,10 +26,26 @@ typedef enum {
  * NOT safe to call concurrently from multiple threads. */
 irq_evt_t wait_event(k_timeout_t timeout);
 
-/* Run a single addressed SS-TWR exchange against anchor `aid`.
- * On a valid response, writes range (m), anchor x/y (m), returns true.
- * Returns false on timeout, RX error, bad frame, or anchor-id mismatch. */
-bool do_one_range_anchor(uint8_t aid, float *range_m, float *ax, float *ay);
+/* SYS_STATUS snapshot the ISR saw when the last good frame arrived
+ * (dwt_cb_data_t.status, taken BEFORE dwt_isr() clears the RX-good bits, so it
+ * is the only place CIADONE is still visible). Valid right after a wait_event()
+ * that returned EVT_RXFCG, until the next RX. */
+uint32_t uwb_last_rx_status(void);
+
+/* One multi-poll exchange: a single MPOL (0xE3) addressed to the `n` anchors in
+ * `addr[]` (1..MPOLL_MAX, in poll order), each asked to answer at the delay
+ * mpoll_delays() gives its index with `gap_us` between responses. Captures up
+ * to `n` RESP7 (0xF4) frames in the RX callback (ISR context, immediate RX
+ * re-arm) and computes one SS-TWR range per anchor that answered.
+ *
+ * out[0..n-1]: ok=false/range 0 for an anchor that stayed silent. Returns the
+ * number that answered, or -errno (-EINVAL bad argument, -EIO the poll could
+ * not be sent). Restores the RX timing registers to their pre-exchange values
+ * on every exit (uwb_radio_owner PHY-state contract). Runner thread only,
+ * inside the tag's own slot, no uwb_radio_owner claim. */
+struct mpoll_resp { bool ok; float range_m; };
+int uwb_mpoll_exchange(uint16_t my_addr, const uint16_t *addr, uint8_t n,
+                       uint16_t gap_us, struct mpoll_resp out[]);
 
 /* Report a solved fix: logs the BLE "P:x,y" line and transmits a 0xEA POS frame
  * to the gateway. Call from the runner thread only, inside its own CFP slot —
@@ -76,9 +93,9 @@ void uwb_set_moving(bool moving);
  * mark. Calibration no longer runs on this thread (see
  * src/cal_run.c and docs/superpowers/specs/2026-08-20-cal-image-rewrite-design.md).
  * After that rewrite, ss_twr_fn() does one-time DW3000 setup and then blocks
- * forever on k_sleep(K_FOREVER) -- it never calls do_one_range_anchor() itself.
+ * forever on k_sleep(K_FOREVER) -- it never ranges itself.
  * So this high-water mark covers only that one-time setup path, on a thread
- * that then sleeps forever; it does NOT cover do_one_range_anchor()'s call
+ * that then sleeps forever; it does NOT cover the ranging call
  * chain, which runs on the runner thread in src/uwb_net_runner.c instead.
  * That thread currently has no equivalent `stack`-style diagnostic. Requires
  * CONFIG_INIT_STACKS; returns 0 when unavailable. Read over NUS with `stack`. */

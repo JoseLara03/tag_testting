@@ -4,7 +4,7 @@
  * Each superframe: RX beacon -> build uwb_net_event -> uwb_net_handle ->
  * execute returned action flags (JOIN / KEEPALIVE / DISCOVER / SWEEP / SLEEP).
  *
- * Ranging primitives (do_one_range_anchor, wait_event) are shared from
+ * Ranging primitives (uwb_mpoll_exchange, wait_event) are shared from
  * uwb_ss_initiator.c.  Frame builders/parsers come from uwb_frame_802_15_4z.
  */
 
@@ -13,6 +13,9 @@
 #include "uwb_net.h"
 #include "uwb_frame_802_15_4z.h"
 #include "uwb_ss_initiator.h"
+#include "twr_frame.h"
+#include "mpoll_core.h"
+#include "anchor_tab.h"
 #include "pos_solver.h"
 #include "pos_ekf.h"
 #include "pos_cfg.h"
@@ -144,47 +147,31 @@ static volatile uint32_t dl_rx_cnt, dl_skip_cnt, dl_bad_cnt;
 /* Cycle counter at the start of the last uwb_radio_tx_cap() TX. */
 static volatile uint32_t last_tx_cyc;
 
-/* Settle time between consecutive anchor polls in a sweep. */
-#define INTER_ANCHOR_DELAY_US        10U
-
-#define DISCOVERY_WINDOW_MS      15U   /* total RX collection window; covers anchor_id=3 (12.5 ms slot) */
+#define DISCOVERY_WINDOW_MS      15U   /* total RX collection window; covers the staggered ABCN of anchor_id=3 (12.5 ms slot) */
 
 /* Rung of the coverage ladder at and above which discovery is suppressed
  * entirely (design §5.3): run_discovery() broadcasts and then holds a 15 ms
  * window open for anchors that are, by definition, not there. */
 #define SCAN_QUIET_RUNG           2U
 
-/* ---- Anchor-pool / CIR selection ---- */
-#define ANCHOR_POOL_MAX           6
-#define ANCHOR_SELECT_MAX         4
-/* A dead anchor's score only ever decayed (EMA_DECAY per missed discovery
- * round) with no floor and no eviction, so with fewer than ANCHOR_SELECT_MAX
- * live competitors a silent anchor's ever-shrinking-but-nonzero score could
- * still place in the top N forever -- selected[] kept naming it and
- * anchor_sweep() kept polling a dead board every single sweep. Evict after
- * this many CONSECUTIVE missed discovery rounds instead of trusting relative
- * score alone. Counted in discovery rounds, not sweeps: anchor_pool_update()/
- * _decay_missed() are only ever called from run_discovery(). */
-#define ANCHOR_POOL_EVICT_MISSES  2
+/* ---- Anchor table (fed by the ABCN replies to the DISCOVERY) ----
+ * The single table shared by discovery (writer) and slot ranging (reader);
+ * both run on the runner thread only, so no lock. It replaces the old anchor
+ * pool (EMA of CIR power + quality): the level is now this tag's own RX level
+ * of each ABCN, see anchor_tab.c. An anchor is evicted after
+ * ANCHOR_TAB_EVICT_MISSES consecutive discovery rounds without hearing it
+ * (the value the old pool used). */
+static struct anchor_tab atab;
 /* The minimum that makes a round "enough" is UWB_NET_MIN_ANCHORS (uwb_net.h),
  * the same symbol the FSM compares n_anchors against. A private copy here is
  * what let this file's sweep gate and the FSM disagree about whether the tag
  * was making progress. */
-#define EMA_ALPHA              0.3f
-#define EMA_DECAY              0.5f
-#define CIR_QUALITY_WEIGHT     1.0f
-
-typedef struct {
-    uint8_t id;
-    float   ema_score;
-    bool    valid;
-    bool    seen;         /* transient: set during discovery, cleared before each round */
-    uint8_t miss_count;   /* consecutive discovery rounds not seen; see ANCHOR_POOL_EVICT_MISSES */
-} anchor_entry_t;
-
-static anchor_entry_t anchor_pool[ANCHOR_POOL_MAX];
-static uint8_t        selected[ANCHOR_SELECT_MAX];
-static uint8_t        n_selected;
+/* Receive buffers of the discovery loop; static because the runner stack is
+ * only RUNNER_STACK bytes. */
+static uint8_t      abcn_buf[TWR_ABCN_MAX_LEN];
+static dwt_rxdiag_t disc_diag;
+/* Source address of the multi-poll of the next slot; set by runner_fn. */
+static uint16_t     sweep_src_addr;
 /* Discover-vs-sweep decision and its state. Pure and host-tested in
  * uwb_net.c/tests/uwb_net -- it used to be three file-scope variables and an
  * inline condition here, and in that shape it latched the tag out of ranging
@@ -251,101 +238,6 @@ void uwb_net_runner_wake(void)
     k_sem_give(&runner_wake);
 }
 
-
-/* ---- DW3000 ISR callbacks (mirror the initiator's; same irq_sem/last_evt) ----
- * NOTE: These are NOT registered here — ss_twr_fn in uwb_ss_initiator.c already
- * registers cb_txdone / cb_rxok / cb_rxto / cb_rxerr via dwt_setcallbacks and
- * port_set_dwic_isr.  The runner reuses the same irq_sem/wait_event path. */
-
-/* =========================================================================
- * Anchor pool helpers
- * ========================================================================= */
-
-static void anchor_pool_update(uint8_t id, int32_t cir_power, uint16_t cir_quality)
-{
-    float score = (float)cir_power + CIR_QUALITY_WEIGHT * (float)cir_quality;
-
-    /* Update existing entry */
-    for (int i = 0; i < ANCHOR_POOL_MAX; i++) {
-        if (anchor_pool[i].valid && anchor_pool[i].id == id) {
-            anchor_pool[i].ema_score = EMA_ALPHA * score +
-                                       (1.0f - EMA_ALPHA) * anchor_pool[i].ema_score;
-            anchor_pool[i].seen       = true;
-            anchor_pool[i].miss_count = 0;
-            return;
-        }
-    }
-    /* New anchor: find empty slot */
-    for (int i = 0; i < ANCHOR_POOL_MAX; i++) {
-        if (!anchor_pool[i].valid) {
-            anchor_pool[i].id         = id;
-            anchor_pool[i].ema_score  = score;
-            anchor_pool[i].valid      = true;
-            anchor_pool[i].seen       = true;
-            anchor_pool[i].miss_count = 0;
-            return;
-        }
-    }
-    /* Pool full: evict lowest-scoring entry */
-    int worst = 0;
-    for (int i = 1; i < ANCHOR_POOL_MAX; i++) {
-        if (anchor_pool[i].ema_score < anchor_pool[worst].ema_score) {
-            worst = i;
-        }
-    }
-    anchor_pool[worst].id         = id;
-    anchor_pool[worst].ema_score  = score;
-    anchor_pool[worst].seen       = true;
-    anchor_pool[worst].miss_count = 0;
-}
-
-static void anchor_pool_decay_missed(void)
-{
-    for (int i = 0; i < ANCHOR_POOL_MAX; i++) {
-        if (anchor_pool[i].valid && !anchor_pool[i].seen) {
-            anchor_pool[i].ema_score *= EMA_DECAY;
-            anchor_pool[i].miss_count++;
-            if (anchor_pool[i].miss_count >= ANCHOR_POOL_EVICT_MISSES) {
-                /* Free the slot outright rather than let a shrinking-but-
-                 * nonzero score keep winning a spot in selected[] against
-                 * too few live competitors. */
-                anchor_pool[i].valid      = false;
-                anchor_pool[i].ema_score  = 0.0f;
-                anchor_pool[i].miss_count = 0;
-            }
-        }
-    }
-}
-
-static void anchor_pool_rebuild_selected(void)
-{
-    /* Collect valid pool indices */
-    uint8_t order[ANCHOR_POOL_MAX];
-    uint8_t count = 0;
-
-    for (int i = 0; i < ANCHOR_POOL_MAX; i++) {
-        if (anchor_pool[i].valid) {
-            order[count++] = (uint8_t)i;
-        }
-    }
-
-    /* Insertion sort descending by ema_score (pool ≤ 6, O(n²) is fine) */
-    for (int i = 1; i < count; i++) {
-        uint8_t key = order[i];
-        int j = i - 1;
-        while (j >= 0 &&
-               anchor_pool[order[j]].ema_score < anchor_pool[key].ema_score) {
-            order[j + 1] = order[j];
-            j--;
-        }
-        order[j + 1] = key;
-    }
-
-    n_selected = (count < ANCHOR_SELECT_MAX) ? count : ANCHOR_SELECT_MAX;
-    for (int i = 0; i < n_selected; i++) {
-        selected[i] = anchor_pool[order[i]].id;
-    }
-}
 
 /* =========================================================================
  * uwb_radio_ops implementation
@@ -466,19 +358,17 @@ int uwb_radio_tx_cap(const uint8_t *buf, size_t len, uint8_t minislot)
 }
 
 /*
- * Broadcast a DISCOVERY frame and collect DISCOVERY_RESPONSE frames for
- * DISCOVERY_WINDOW_MS.  Updates anchor_pool EMA scores and rebuilds selected[].
+ * Broadcast a DISCOVERY frame and collect the ABCN (0xF1) every anchor answers
+ * with, in its staggered slot, for DISCOVERY_WINDOW_MS. Each ABCN carries the
+ * anchor's position; the tag's own RX level of it (CIA ipatov power and
+ * accumulated-symbol count) feeds anchor_tab, which ranging reads to pick the
+ * best 4.
  * src_addr: tag's current short address (UWB_ADDR_UNASSOC before joining).
- * Note: anchor ID is taken from the low byte of src_addr in each response.
- * FUTURE WORK: anti-collision — anchors currently respond with Aloha;
- *   planned fix is per-anchor mini-slot (id × T_MINISLOT_MS).
+ * Returns the number of anchors a multi-poll would address (<= 4).
  */
 static int run_discovery(uint16_t src_addr)
 {
-    /* Reset seen flags for decay tracking */
-    for (int i = 0; i < ANCHOR_POOL_MAX; i++) {
-        anchor_pool[i].seen = false;
-    }
+    anchor_tab_round_begin(&atab);
 
     /* Broadcast DISCOVERY frame */
     uint8_t disc_buf[UWB_FRAME_LEN_DISC];
@@ -497,89 +387,119 @@ static int run_discovery(uint16_t src_addr)
         }
     }
 
-    /* Collect DISCOVERY_RESPONSE frames within DISCOVERY_WINDOW_MS.
-     * uwb_radio_rx_beacon() disables HW timeouts (setrxtimeout(0)) — correct
-     * for this open-ended collection window; anchor_sweep() restores them.
+    /* Collect ABCN frames within DISCOVERY_WINDOW_MS.
+     * uwb_radio_rx_beacon() disables HW timeouts (setrxtimeout(0)) -- correct
+     * for this open-ended collection window; the ranging exchange sets its own.
      *
      * Each call is armed for the FULL remaining time, not a fixed slice --
      * mirrors the beacon RX loop a few hundred lines below, which re-arms
      * only after actually consuming a frame. Slicing into fixed-size chunks
-     * (the previous DISCOVERY_RX_SLOT_MS=3 ms design) re-arms the DW3000
-     * receiver on a fixed timer regardless of whether a frame arrived, and
-     * each re-arm (dwt_setrxtimeout/setpreambledetecttimeout/setinterrupt/
-     * rxenable, several SPI writes) leaves a brief gap where the receiver is
-     * not listening. Anchor id 2 (short address 0x0003) replies at exactly
-     * DISC_BASE_UUS + 2*DISC_SLOT_UUS = 9.0 ms -- precisely on a 3 ms slice
-     * boundary -- so its response was the one structurally at risk of being
-     * clipped by that gap, every single discovery round. Arming for the
-     * full remaining time each iteration means the receiver only goes
-     * through a re-arm after it has actually consumed a frame, so no
-     * anchor's fixed response delay can alias against a polling boundary. */
+     * re-arms the DW3000 receiver on a fixed timer regardless of whether a
+     * frame arrived, and each re-arm leaves a brief gap where the receiver is
+     * not listening. Anchor id 2 replies at exactly DISC_BASE_UUS +
+     * 2*DISC_SLOT_UUS = 9.0 ms -- precisely on a 3 ms slice boundary -- so
+     * its response was the one structurally at risk of being clipped by that
+     * gap, every single discovery round. Arming for the full remaining time
+     * means the receiver only re-arms after it has consumed a frame. */
     {
         uint32_t t_end = k_uptime_get_32() + DISCOVERY_WINDOW_MS;
-        uint8_t  resp_buf[UWB_FRAME_LEN_RESP];
 
         for (;;) {
             int32_t rem = (int32_t)(t_end - k_uptime_get_32());
             if (rem <= 0) {
                 break;
             }
-            int rlen = uwb_radio_rx_beacon(resp_buf, sizeof(resp_buf), (uint32_t)rem);
-            if (rlen > 0 && uwb_frame_is_response(resp_buf, (size_t)rlen)) {
-                uint16_t src  = 0;
-                int32_t  cir_p = 0;
-                uint16_t cir_q = 0;
-                if (uwb_frame_parse_discovery_response(resp_buf, (size_t)rlen,
-                                                        &src, &cir_p, &cir_q) == 0) {
-                    anchor_pool_update((uint8_t)src, cir_p, cir_q);
+            int rlen = uwb_radio_rx_beacon(abcn_buf, sizeof(abcn_buf), (uint32_t)rem);
+            if (rlen <= 0) {
+                continue;
+            }
+
+            uint16_t        src = 0;
+            struct twr_abcn ab;
+            const uint8_t  *dl = NULL;
+            uint8_t         dl_len = 0;
+
+            /* hop >= 1 only: a hop-0 ABCN is the gateway's, and the gateway
+             * never answers a multi-poll. */
+            if (twr_abcn_parse(abcn_buf, (size_t)rlen, &src, &ab, &dl, &dl_len) != 0 ||
+                ab.hop < 1u) {
+                continue;
+            }
+
+            /* Read the CIA diagnostics right here, before any further RX is
+             * armed (the registers describe the LAST frame). Only when the
+             * ISR's status snapshot says CIADONE: without it the figures are
+             * stale or zero and the level would be a lie. dwt_isr() clears
+             * CIADONE before it calls the callback, so the snapshot the
+             * callback takes (uwb_last_rx_status()) is the only place it is
+             * still visible. */
+            int16_t level = ANCHOR_TAB_LEVEL_UNKNOWN;
+
+            if (uwb_last_rx_status() & DWT_INT_CIADONE_BIT_MASK) {
+                int16_t l;
+
+                dwt_readdiagnostics(&disc_diag);
+                if (mpoll_level_x10(disc_diag.ipatovPower,
+                                    disc_diag.ipatovAccumCount, &l)) {
+                    level = l;
                 }
             }
+            anchor_tab_heard(&atab, src, ab.x_mm, ab.y_mm, ab.z_mm, level);
         }
     }
 
 finish:
-    anchor_pool_decay_missed();
-    anchor_pool_rebuild_selected();
-    return n_selected;
+    anchor_tab_round_end(&atab);
+    {
+        uint16_t sel[MPOLL_MAX];
+
+        return (int)anchor_tab_select(&atab, sel);
+    }
 }
 
 /*
- * Sweep all known anchors; fill `out` with measurements; return count.
- * Shared implementation for both discover and sweep.
+ * One multi-poll of the best (up to) 4 anchors of the table. Fills `out` with
+ * one pos_meas per anchor that answered and returns the count (0 when nothing
+ * was selected or the exchange failed).
+ *
+ * TASK 7 TO FINISH: this is the minimal wiring that keeps the runner coherent
+ * now that the anchor sweep is gone. Task 7 adds the mpoll_stats note, the
+ * runtime gap (`mp gap`), the RAW path (which needs the per-index ranges, not
+ * only the answered ones) and the POS7 publish.
  */
 static int anchor_sweep(struct pos_meas *out, size_t max)
 {
-    /* uwb_radio_rx_beacon() disables both HW timeouts (setrxtimeout(0),
-     * setpreambledetecttimeout(0)) for open-ended beacon/discovery listening.
-     * Those settings persist, so restore them here before TWR. */
-    dwt_setrxaftertxdelay(POLL_TX_TO_RESP_RX_DLY_UUS);
-    dwt_setrxtimeout(RESP_RX_TIMEOUT_UUS);
-    dwt_setpreambledetecttimeout(PRE_TIMEOUT);
+    uint16_t sel[MPOLL_MAX];
+    uint8_t  n_sel = anchor_tab_select(&atab, sel);
 
-    size_t n = 0;
+    if (n_sel == 0) {
+        return 0;
+    }
 
-    /* One dz for every anchor: all anchors are ceiling-mounted at one height,
-     * so v1 carries a single tag-side pair of constants rather than per-anchor
-     * z in the E1 frame (which would need anchor firmware). Read once per
-     * sweep -- it can change under us from the BT RX thread via `pos z`, and a
-     * fix built from two different dz values would be incoherent. */
+    struct mpoll_resp rsp[MPOLL_MAX];
+
+    if (uwb_mpoll_exchange(sweep_src_addr, sel, n_sel, MPOLL_GAP_US_DEFAULT, rsp) < 0) {
+        return 0;
+    }
+
+    /* One dz for every anchor: all anchors are ceiling-mounted at one height.
+     * Read once per exchange -- it can change under us from the BT RX thread
+     * via `pos z`, and a fix built from two different dz values would be
+     * incoherent. */
     const float dz = pos_cfg_dz_m();
+    size_t      n  = 0;
 
-    for (size_t i = 0; i < n_selected && n < max; i++) {
-        if (i > 0) {
-            k_sleep(K_USEC(INTER_ANCHOR_DELAY_US));
+    for (uint8_t i = 0; i < n_sel && n < max; i++) {
+        float ax, ay;
+
+        if (!rsp[i].ok || !anchor_tab_pos_m(&atab, sel[i], &ax, &ay)) {
+            continue;
         }
-
-        float r, ax, ay;
-        bool ok = do_one_range_anchor(selected[i], &r, &ax, &ay);
-
-        if (ok) {
-            out[n].x       = ax;
-            out[n].y       = ay;
-            out[n].dz      = dz;
-            out[n].range_m = r;
-            n++;
-        }
+        out[n].x       = ax;
+        out[n].y       = ay;
+        out[n].dz      = dz;
+        out[n].range_m = rsp[i].range_m;
+        n++;
     }
 
     return (int)n;
@@ -647,6 +567,11 @@ static void dw_wake(void)
      * driver. RX-only front end: no PA on this board. Must mirror the
      * init-time call in uwb.c exactly. */
     dwt_setlnapamode(DWT_LNA_ENABLE);
+
+    /* Same reasoning for the CIA diagnostic logging: without it the
+     * ipatovPower/AccumCount read as zero and run_discovery() reports every
+     * anchor's level as unknown. Must mirror uwb.c. */
+    dwt_configciadiag(DW_CIA_DIAG_LOG_ALL);
 
     /* Re-apply the runner-owned TWR params + antenna delays. */
     dwt_setrxaftertxdelay(POLL_TX_TO_RESP_RX_DLY_UUS);
@@ -1283,6 +1208,7 @@ static void runner_fn(void *p1, void *p2, void *p3)
                 uwb_radio_sleep_until_strict(slot_start);
 
                 struct pos_meas meas[POS_MAX_ANCHORS];
+                sweep_src_addr = ctx.short_addr;
                 int n = uwb_radio_sweep(meas, POS_MAX_ANCHORS);
 
                 uwb_sweep_gate_swept(&sweep_gate, (uint8_t)(n > 0 ? n : 0));
