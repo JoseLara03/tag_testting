@@ -452,7 +452,7 @@ static int run_discovery(uint16_t src_addr)
                     level = l;
                 }
             }
-            anchor_tab_heard(&atab, src, ab.x_mm, ab.y_mm, ab.z_mm, level);
+            anchor_tab_heard(&atab, src, ab.hop, ab.x_mm, ab.y_mm, ab.z_mm, level);
         }
     }
 

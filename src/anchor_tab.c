@@ -1,3 +1,4 @@
+#include <math.h>
 #include <string.h>
 
 #include "anchor_tab.h"
@@ -17,7 +18,7 @@ void anchor_tab_round_begin(struct anchor_tab *t)
 	}
 }
 
-void anchor_tab_heard(struct anchor_tab *t, uint16_t addr,
+void anchor_tab_heard(struct anchor_tab *t, uint16_t addr, uint8_t hop,
 		      int32_t x_mm, int32_t y_mm, int32_t z_mm, int16_t level_x10)
 {
 	struct anchor_tab_entry *s = NULL;
@@ -51,6 +52,7 @@ void anchor_tab_heard(struct anchor_tab *t, uint16_t addr,
 	} else if (known) {
 		s->ema_x10 += EMA_ALPHA * ((float)level_x10 - s->ema_x10);
 	}
+	s->hop = hop;
 	s->x_mm = x_mm;
 	s->y_mm = y_mm;
 	s->z_mm = z_mm;
@@ -69,31 +71,106 @@ void anchor_tab_round_end(struct anchor_tab *t)
 	}
 }
 
+/* Twice the largest triangle area (m^2, x/y) over the entries idx[0..n-1];
+ * the same measure as anchor_spread() in pos_solver.c. */
+static float spread_m2(const struct anchor_tab *t, const int *idx, int n)
+{
+	float best = 0.0f;
+
+	for (int i = 0; i < n; i++) {
+		for (int j = i + 1; j < n; j++) {
+			for (int k = j + 1; k < n; k++) {
+				const struct anchor_tab_entry *a = &t->e[idx[i]];
+				const struct anchor_tab_entry *b = &t->e[idx[j]];
+				const struct anchor_tab_entry *c = &t->e[idx[k]];
+				float cross = ((float)(b->x_mm - a->x_mm) * (float)(c->y_mm - a->y_mm)
+					       - (float)(b->y_mm - a->y_mm) * (float)(c->x_mm - a->x_mm))
+					      / 1.0e6f;
+
+				if (fabsf(cross) > best) {
+					best = fabsf(cross);
+				}
+			}
+		}
+	}
+	return best;
+}
+
+/* true when entry a ranks before entry b by ema desc, then lower addr. */
+static bool ema_before(const struct anchor_tab_entry *a, const struct anchor_tab_entry *b)
+{
+	return a->ema_x10 > b->ema_x10 || (a->ema_x10 == b->ema_x10 && a->addr < b->addr);
+}
+
 uint8_t anchor_tab_select(const struct anchor_tab *t, uint16_t out[MPOLL_MAX])
 {
-	bool used[ANCHOR_TAB_MAX] = { false };
-	uint8_t n = 0;
+	int order[ANCHOR_TAB_MAX];
+	int total = 0;
+	int n;
+	int sel[MPOLL_MAX];
 
-	while (n < MPOLL_MAX) {
-		int best = -1;
-
-		for (int i = 0; i < ANCHOR_TAB_MAX; i++) {
-			if (!t->e[i].valid || used[i]) {
-				continue;
-			}
-			if (best < 0 || t->e[i].ema_x10 > t->e[best].ema_x10 ||
-			    (t->e[i].ema_x10 == t->e[best].ema_x10 &&
-			     t->e[i].addr < t->e[best].addr)) {
-				best = i;
-			}
+	for (int i = 0; i < ANCHOR_TAB_MAX; i++) {
+		if (t->e[i].valid) {
+			order[total++] = i;
 		}
-		if (best < 0) {
-			break;
-		}
-		used[best] = true;
-		out[n++] = t->e[best].addr;
 	}
-	return n;
+	for (int i = 1; i < total; i++) {	/* insertion sort, ema desc */
+		int v = order[i];
+		int j = i - 1;
+
+		while (j >= 0 && ema_before(&t->e[v], &t->e[order[j]])) {
+			order[j + 1] = order[j];
+			j--;
+		}
+		order[j + 1] = v;
+	}
+	n = total < MPOLL_MAX ? total : MPOLL_MAX;
+	for (int i = 0; i < n; i++) {
+		sel[i] = order[i];
+	}
+
+	if (n >= 3 && spread_m2(t, sel, n) < ANCHOR_TAB_SPREAD_MIN_M2) {
+		int trial[MPOLL_MAX];
+
+		for (int i = 0; i < n; i++) {
+			trial[i] = sel[i];
+		}
+		for (int next = n; next < total; next++) {
+			trial[n - 1] = order[next];	/* replace the weakest member */
+			if (spread_m2(t, trial, n) >= ANCHOR_TAB_SPREAD_MIN_M2) {
+				for (int i = 0; i < n; i++) {
+					sel[i] = trial[i];
+				}
+				break;
+			}
+		}
+	}
+
+	/* Reporter first: lowest hop, then higher ema, then lower addr. */
+	if (n > 1) {
+		int r = 0;
+
+		for (int i = 1; i < n; i++) {
+			const struct anchor_tab_entry *a = &t->e[sel[i]];
+			const struct anchor_tab_entry *b = &t->e[sel[r]];
+
+			if (a->hop < b->hop || (a->hop == b->hop && ema_before(a, b))) {
+				r = i;
+			}
+		}
+		if (r != 0) {
+			int v = sel[r];
+
+			for (int i = r; i > 0; i--) {
+				sel[i] = sel[i - 1];
+			}
+			sel[0] = v;
+		}
+	}
+	for (int i = 0; i < n; i++) {
+		out[i] = t->e[sel[i]].addr;
+	}
+	return (uint8_t)n;
 }
 
 bool anchor_tab_pos_m(const struct anchor_tab *t, uint16_t addr, float *x_m, float *y_m)
