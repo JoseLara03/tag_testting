@@ -375,7 +375,8 @@ int twr_pos_parse(const uint8_t *buf, size_t len, uint16_t *src, uint16_t *dest,
 
 /* ---- Aggregated uplink ------------------------------------------------- */
 
-int twr_agg_begin(uint8_t *buf, size_t cap, uint16_t src, uint16_t dest, uint8_t hop)
+int twr_agg_begin(uint8_t *buf, size_t cap, uint16_t src, uint16_t dest, uint8_t hop,
+		   uint8_t zone_id)
 {
 	if (!buf || hop > TWR_HOP_MAX) {
 		return -EINVAL;
@@ -385,7 +386,8 @@ int twr_agg_begin(uint8_t *buf, size_t cap, uint16_t src, uint16_t dest, uint8_t
 	}
 	hdr_put(buf, dest, src, TWR_FRAME_TYPE_AGG);
 	buf[10] = hop;
-	buf[11] = 0;
+	buf[11] = zone_id;
+	buf[12] = 0;
 	return TWR_AGG_HDR_LEN;
 }
 
@@ -397,7 +399,7 @@ int twr_agg_add(uint8_t *buf, size_t cap, size_t *len, uint8_t type,
 	}
 	size_t lim = cap < TWR_AGG_MAX_LEN ? cap : TWR_AGG_MAX_LEN;
 	size_t l = *len;
-	if (l < TWR_AGG_HDR_LEN || buf[11] == 255 || l > lim || lim - l < 2u + plen) {
+	if (l < TWR_AGG_HDR_LEN || buf[12] == 255 || l > lim || lim - l < 2u + plen) {
 		return -EMSGSIZE;
 	}
 	buf[l] = type;
@@ -405,15 +407,15 @@ int twr_agg_add(uint8_t *buf, size_t cap, size_t *len, uint8_t type,
 	if (plen) {
 		memcpy(&buf[l + 2], payload, plen);
 	}
-	buf[11]++;
+	buf[12]++;
 	*len = l + 2u + plen;
 	return 0;
 }
 
 int twr_agg_parse_hdr(const uint8_t *buf, size_t len, uint16_t *src, uint16_t *dest,
-		      uint8_t *hop, uint8_t *n_rec)
+		      uint8_t *hop, uint8_t *zone_id, uint8_t *n_rec)
 {
-	if (!buf || !src || !dest || !hop || !n_rec || len < TWR_AGG_HDR_LEN ||
+	if (!buf || !src || !dest || !hop || !zone_id || !n_rec || len < TWR_AGG_HDR_LEN ||
 	    len > TWR_AGG_MAX_LEN || !hdr_ok(buf, TWR_FRAME_TYPE_AGG) ||
 	    buf[10] > TWR_HOP_MAX) {
 		return -EBADMSG;
@@ -421,7 +423,8 @@ int twr_agg_parse_hdr(const uint8_t *buf, size_t len, uint16_t *src, uint16_t *d
 	*dest = get16(&buf[5]);
 	*src = get16(&buf[7]);
 	*hop = buf[10];
-	*n_rec = buf[11];
+	*zone_id = buf[11];
+	*n_rec = buf[12];
 	return 0;
 }
 

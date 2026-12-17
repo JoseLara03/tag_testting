@@ -142,29 +142,30 @@ int twr_pos_parse(const uint8_t *buf, size_t len, uint16_t *src, uint16_t *dest,
 
 /* ---- Aggregated uplink (0xF2) and its records ---------------------------- */
 
-#define TWR_AGG_HDR_LEN   12      /* 10-byte header + hop + n_rec */
+#define TWR_AGG_HDR_LEN   13      /* 10-byte header + hop + zone_id + n_rec */
 #define TWR_AGG_MAX_LEN   1021    /* DW3000 extended PHR, 1023 minus FCS; enabled in plan 4 */
 #define TWR_REC_POS_LEN   15
 #define TWR_REC_INFO_LEN  14
 enum twr_rec_type { TWR_REC_POS = 1, TWR_REC_TAGINFO = 2, TWR_REC_JOIN = 3, TWR_REC_ALERT = 4,
 		    TWR_REC_STATUS = 5, TWR_REC_ACK = 6, TWR_REC_SURVEY = 7, TWR_REC_KA = 8 };
 
-/* Frame: header(10) hop(1) n_rec(1) then records type(1) len(1) payload(len).
- * begin: TWR_AGG_HDR_LEN, -EINVAL (null, hop > TWR_HOP_MAX), -EMSGSIZE (cap < 12).
+/* Frame: header(10) hop(1) zone_id(1) n_rec(1) then records; records inherit the
+ * reporting anchor's zone (zone_id is 0 in phase 1). Records: type(1) len(1) payload(len).
+ * begin: TWR_AGG_HDR_LEN, -EINVAL (null, hop > TWR_HOP_MAX), -EMSGSIZE (cap < 13).
  * add: 0, -EINVAL (null, payload NULL with plen > 0), -EMSGSIZE (the frame would
  * exceed min(cap, TWR_AGG_MAX_LEN), or n_rec is already 255); on error *len and
  * n_rec are unchanged. */
-int  twr_agg_begin(uint8_t *buf, size_t cap, uint16_t src, uint16_t dest, uint8_t hop);
+int  twr_agg_begin(uint8_t *buf, size_t cap, uint16_t src, uint16_t dest, uint8_t hop, uint8_t zone_id);
 int  twr_agg_add(uint8_t *buf, size_t cap, size_t *len, uint8_t type,
 		 const uint8_t *payload, uint8_t plen);
-/* parse_hdr: 0 or -EBADMSG (len < 12 or > TWR_AGG_MAX_LEN, bad header/type,
+/* parse_hdr: 0 or -EBADMSG (len < 13 or > TWR_AGG_MAX_LEN, bad header/type,
  * hop > 3); outputs written only on success.
  * next: *off is where to read; 0 or TWR_AGG_HDR_LEN both mean "first record".
  * Returns 1 (record read, *off advanced past it), 0 exactly at the end (*off ==
  * len), -EBADMSG (record header or payload past len, or *off > len); on any
  * return but 1 the outputs and *off are untouched. *payload points into buf. */
 int  twr_agg_parse_hdr(const uint8_t *buf, size_t len, uint16_t *src, uint16_t *dest,
-		       uint8_t *hop, uint8_t *n_rec);
+		       uint8_t *hop, uint8_t *zone_id, uint8_t *n_rec);
 int  twr_agg_next(const uint8_t *buf, size_t len, size_t *off,
 		  uint8_t *type, const uint8_t **payload, uint8_t *plen);
 

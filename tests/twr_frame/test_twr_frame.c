@@ -124,6 +124,7 @@ static void test_dl_path_limits(void)
 	CHECK(twr_dl_put(buf, sizeof buf, &e) == 5 + 6 + 2);
 	size_t off = 0; struct twr_dl_elem o;
 	CHECK(twr_dl_next(buf, 13, &off, &o) == 1);
+	CHECK(o.path_n == 3 && o.path[0] == 1 && o.path[1] == 2 && o.path[2] == 3);
 	/* hand-built path_n 4 */
 	uint8_t bad[] = { 3, 1, 0, 4, 1,0,2,0,3,0,4,0, 0 };
 	off = 0;
@@ -266,6 +267,7 @@ static void test_pos_raw_roundtrip(void)
 	CHECK(b[20] == 0x00 && b[21] == 0x00);
 	CHECK(b[23] == 0x0C);
 	CHECK(twr_pos_parse(b, 37, &s, &d, &o) == 0);
+	CHECK(o.u.raw.pad == 0);
 	CHECK(o.u.raw.range_mm[0] == 1000 && o.u.raw.range_mm[1] == 2000 &&
 	      o.u.raw.range_mm[2] == 3000 && o.u.raw.range_mm[3] == 4000);
 	CHECK(o.flags == (TWR_POS_F_RAW | TWR_POS_F_INFO) && o.batt == 0xFF &&
@@ -322,24 +324,24 @@ static void test_agg_build_parse(void)
 	uint8_t b[64]; uint8_t rec[TWR_REC_POS_LEN];
 	struct twr_pos p = pos_sample();
 	CHECK(twr_rec_pos_put(rec, 0xABCD, &p) == TWR_REC_POS_LEN);
-	size_t len = (size_t)twr_agg_begin(b, sizeof b, 7, 2, 2);
+	size_t len = (size_t)twr_agg_begin(b, sizeof b, 7, 2, 2, 5);
 	CHECK(len == TWR_AGG_HDR_LEN);
 	CHECK(b[0] == 0x41 && b[1] == 0x88 && b[3] == 0xCA && b[4] == 0xDE);
 	CHECK(b[5] == 2 && b[6] == 0 && b[7] == 7 && b[8] == 0 && b[9] == 0xF2);
-	CHECK(b[10] == 2 && b[11] == 0);
+	CHECK(b[10] == 2 && b[11] == 5 && b[12] == 0);
 	CHECK(twr_agg_add(b, sizeof b, &len, TWR_REC_POS, rec, TWR_REC_POS_LEN) == 0);
 	const uint8_t st[5] = {1, 2, 3, 4, 5};
 	CHECK(twr_agg_add(b, sizeof b, &len, TWR_REC_STATUS, st, 5) == 0);
-	CHECK(len == 12 + 2 + 15 + 2 + 5 && b[11] == 2);
-	CHECK(b[12] == 1 && b[13] == 15 && b[12 + 17] == 5 && b[12 + 18] == 5);
+	CHECK(len == 13 + 2 + 15 + 2 + 5 && b[12] == 2);
+	CHECK(b[13] == 1 && b[14] == 15 && b[13 + 17] == 5 && b[13 + 18] == 5);
 
-	uint16_t s, d; uint8_t hop, n;
-	CHECK(twr_agg_parse_hdr(b, len, &s, &d, &hop, &n) == 0);
-	CHECK(s == 7 && d == 2 && hop == 2 && n == 2);
+	uint16_t s, d; uint8_t hop, zone, n;
+	CHECK(twr_agg_parse_hdr(b, len, &s, &d, &hop, &zone, &n) == 0);
+	CHECK(s == 7 && d == 2 && hop == 2 && zone == 5 && n == 2);
 	size_t off = TWR_AGG_HDR_LEN;      /* documented form: start at the header length */
 	uint8_t type, plen; const uint8_t *pl;
 	CHECK(twr_agg_next(b, len, &off, &type, &pl, &plen) == 1);
-	CHECK(type == TWR_REC_POS && plen == 15 && pl == b + 14);
+	CHECK(type == TWR_REC_POS && plen == 15 && pl == b + 15);
 	uint16_t tag; struct twr_pos q;
 	CHECK(twr_rec_pos_get(pl, plen, &tag, &q) == 0 && tag == 0xABCD);
 	CHECK(q.fix_cnt == 0x0102 && q.u.fix.x_mm == 1000 && q.u.fix.y_mm == -2000);
@@ -355,52 +357,52 @@ static void test_agg_build_parse(void)
 
 static void test_agg_add_full(void)
 {
-	uint8_t b[20]; size_t len = (size_t)twr_agg_begin(b, sizeof b, 7, 2, 1);
+	uint8_t b[21]; size_t len = (size_t)twr_agg_begin(b, sizeof b, 7, 2, 1, 0);
 	uint8_t pl[15] = {0};
 	CHECK(twr_agg_add(b, sizeof b, &len, TWR_REC_POS, pl, 15) == -EMSGSIZE);
-	CHECK(len == TWR_AGG_HDR_LEN && b[11] == 0);
-	CHECK(twr_agg_add(b, sizeof b, &len, TWR_REC_POS, pl, 6) == 0);   /* 12 + 8 == 20 fits exactly */
-	CHECK(len == 20 && b[11] == 1);
+	CHECK(len == TWR_AGG_HDR_LEN && b[12] == 0);
+	CHECK(twr_agg_add(b, sizeof b, &len, TWR_REC_POS, pl, 6) == 0);   /* 13 + 8 == 21 fits exactly */
+	CHECK(len == 21 && b[12] == 1);
 	CHECK(twr_agg_add(b, sizeof b, &len, TWR_REC_KA, NULL, 0) == -EMSGSIZE);
-	CHECK(len == 20 && b[11] == 1);
+	CHECK(len == 21 && b[12] == 1);
 	CHECK(twr_agg_add(b, sizeof b, &len, TWR_REC_KA, NULL, 1) == -EINVAL);
 	CHECK(twr_agg_add(NULL, sizeof b, &len, TWR_REC_KA, NULL, 0) == -EINVAL);
 	/* cap beyond TWR_AGG_MAX_LEN is clamped */
 	static uint8_t big[2000]; uint8_t rec[200] = {0};
-	size_t bl = (size_t)twr_agg_begin(big, sizeof big, 1, 0, 0);
+	size_t bl = (size_t)twr_agg_begin(big, sizeof big, 1, 0, 0, 0);
 	int added = 0;
 	while (twr_agg_add(big, sizeof big, &bl, TWR_REC_STATUS, rec, 200) == 0) { added++; }
-	CHECK(added == 4 && bl == 12 + 4 * 202 && bl <= TWR_AGG_MAX_LEN && big[11] == 4);
+	CHECK(added == 4 && bl == 13 + 4 * 202 && bl <= TWR_AGG_MAX_LEN && big[12] == 4);
 	/* n_rec saturation */
-	uint8_t c[600]; size_t cl = (size_t)twr_agg_begin(c, sizeof c, 1, 0, 0);
+	uint8_t c[600]; size_t cl = (size_t)twr_agg_begin(c, sizeof c, 1, 0, 0, 0);
 	for (int i = 0; i < 255; i++) { CHECK(twr_agg_add(c, sizeof c, &cl, TWR_REC_KA, NULL, 0) == 0); }
-	CHECK(c[11] == 255);
+	CHECK(c[12] == 255);
 	size_t before = cl;
 	CHECK(twr_agg_add(c, sizeof c, &cl, TWR_REC_KA, NULL, 0) == -EMSGSIZE);
-	CHECK(cl == before && c[11] == 255);
+	CHECK(cl == before && c[12] == 255);
 }
 
 static void test_agg_begin_rejects(void)
 {
-	uint8_t b[12];
-	CHECK(twr_agg_begin(b, 12, 1, 2, 3) == 12);
-	CHECK(twr_agg_begin(b, 12, 1, 2, 4) == -EINVAL);
-	CHECK(twr_agg_begin(NULL, 12, 1, 2, 0) == -EINVAL);
-	CHECK(twr_agg_begin(b, 11, 1, 2, 0) == -EMSGSIZE);
-	uint16_t s = 9, d = 9; uint8_t hop = 9, n = 9;
-	uint8_t f[12] = {0x41,0x88,0,0xCA,0xDE,0,0,0,0,0xF2,1,0};
-	CHECK(twr_agg_parse_hdr(f, 11, &s, &d, &hop, &n) == -EBADMSG);
-	f[9] = 0xF3; CHECK(twr_agg_parse_hdr(f, 12, &s, &d, &hop, &n) == -EBADMSG);
-	f[9] = 0xF2; f[0] = 0x42; CHECK(twr_agg_parse_hdr(f, 12, &s, &d, &hop, &n) == -EBADMSG);
-	f[0] = 0x41; f[10] = 4; CHECK(twr_agg_parse_hdr(f, 12, &s, &d, &hop, &n) == -EBADMSG);
+	uint8_t b[13];
+	CHECK(twr_agg_begin(b, 13, 1, 2, 3, 0) == 13);
+	CHECK(twr_agg_begin(b, 13, 1, 2, 4, 0) == -EINVAL);
+	CHECK(twr_agg_begin(NULL, 13, 1, 2, 0, 0) == -EINVAL);
+	CHECK(twr_agg_begin(b, 12, 1, 2, 0, 0) == -EMSGSIZE);
+	uint16_t s = 9, d = 9; uint8_t hop = 9, z = 9, n = 9;
+	uint8_t f[13] = {0x41,0x88,0,0xCA,0xDE,0,0,0,0,0xF2,1,0,0};
+	CHECK(twr_agg_parse_hdr(f, 12, &s, &d, &hop, &z, &n) == -EBADMSG);
+	f[9] = 0xF3; CHECK(twr_agg_parse_hdr(f, 13, &s, &d, &hop, &z, &n) == -EBADMSG);
+	f[9] = 0xF2; f[0] = 0x42; CHECK(twr_agg_parse_hdr(f, 13, &s, &d, &hop, &z, &n) == -EBADMSG);
+	f[0] = 0x41; f[10] = 4; CHECK(twr_agg_parse_hdr(f, 13, &s, &d, &hop, &z, &n) == -EBADMSG);
 	f[10] = 1;
-	CHECK(twr_agg_parse_hdr(f, TWR_AGG_MAX_LEN + 1, &s, &d, &hop, &n) == -EBADMSG);
-	CHECK(s == 9 && d == 9 && hop == 9 && n == 9);
+	CHECK(twr_agg_parse_hdr(f, TWR_AGG_MAX_LEN + 1, &s, &d, &hop, &z, &n) == -EBADMSG);
+	CHECK(s == 9 && d == 9 && hop == 9 && z == 9 && n == 9);
 }
 
 static void test_agg_next_rejects(void)
 {
-	uint8_t b[32]; size_t len = (size_t)twr_agg_begin(b, sizeof b, 1, 0, 0);
+	uint8_t b[32]; size_t len = (size_t)twr_agg_begin(b, sizeof b, 1, 0, 0, 0);
 	const uint8_t pl[4] = {1, 2, 3, 4};
 	CHECK(twr_agg_add(b, sizeof b, &len, TWR_REC_STATUS, pl, 4) == 0);
 	uint8_t type = 0, plen = 0; const uint8_t *p = NULL;
@@ -408,7 +410,7 @@ static void test_agg_next_rejects(void)
 	CHECK(twr_agg_next(b, len - 1, &off, &type, &p, &plen) == -EBADMSG);   /* payload past end */
 	CHECK(off == TWR_AGG_HDR_LEN && type == 0 && p == NULL);
 	CHECK(twr_agg_next(b, TWR_AGG_HDR_LEN + 1, &off, &type, &p, &plen) == -EBADMSG);  /* truncated header */
-	b[13] = 200;
+	b[14] = 200;
 	CHECK(twr_agg_next(b, len, &off, &type, &p, &plen) == -EBADMSG);       /* len points outside */
 	CHECK(off == TWR_AGG_HDR_LEN);
 	off = len + 1;
