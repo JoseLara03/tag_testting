@@ -1,11 +1,49 @@
 #include "tag_alert_core.h"
 #include <string.h>
+#include <stddef.h>
+#include "cal_math.h"   /* cal_crc32 -- shared, host-tested CRC32 */
 
 void tag_alert_core_init(struct tag_alert_core *c, uint8_t epoch_from_nvs)
 {
     memset(c, 0, sizeof(*c));
     c->state = TAG_ALERT_OFF;
     c->epoch = epoch_from_nvs;
+}
+
+void tag_alert_core_resume(struct tag_alert_core *c)
+{
+    c->state      = TAG_ALERT_HELP;
+    c->repeat_seq = 0;
+    c->next_tx_ms = 0;   /* due as soon as the runner asks */
+    c->armed      = true;
+}
+
+static uint16_t rec_crc(const struct tag_alert_rec *r)
+{
+    return (uint16_t)cal_crc32(r, offsetof(struct tag_alert_rec, crc));
+}
+
+void tag_alert_rec_encode(struct tag_alert_rec *r, uint8_t epoch, bool active)
+{
+    r->epoch  = epoch;
+    r->active = active ? 1u : 0u;
+    r->crc    = rec_crc(r);
+}
+
+void tag_alert_rec_decode(const void *buf, int len, uint8_t *epoch, bool *resume)
+{
+    struct tag_alert_rec r;
+
+    *epoch  = 0;
+    *resume = false;
+    if (buf == NULL || len != (int)sizeof(r)) {
+        return;
+    }
+    memcpy(&r, buf, sizeof(r));
+    *epoch = r.epoch;
+    if (rec_crc(&r) == r.crc && r.active <= 1u) {
+        *resume = (r.active == 1u);
+    }
 }
 
 bool tag_alert_core_raise(struct tag_alert_core *c, uint32_t now_ms)

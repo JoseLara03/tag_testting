@@ -372,11 +372,15 @@ static void tag_cmd_on_rx(const uint8_t *data, uint16_t len)
 		return;
 	}
 
-	if (strcmp(buf, "help") == 0) {
+	/* "help" / "help status": "HELP on|off e<epoch>" plus " boot" when the HELP
+	 * in force was resumed from NVS at power-up (nobody pressed it in this
+	 * boot) -- 17 chars at most. */
+	if (strcmp(buf, "help") == 0 || strcmp(buf, "help status") == 0) {
 		char msg[20];
 
-		snprintf(msg, sizeof(msg), "HELP %s e%u\n",
-			 tag_alert_active() ? "on" : "off", tag_alert_epoch());
+		snprintf(msg, sizeof(msg), "HELP %s e%u%s\n",
+			 tag_alert_active() ? "on" : "off", tag_alert_epoch(),
+			 tag_alert_resumed() ? " boot" : "");
 		ble_log_send(msg);
 		return;
 	}

@@ -32,6 +32,10 @@ bool tag_alert_active(void);
  * cancelled, the epoch that was cancelled), so it never regresses. */
 uint8_t tag_alert_epoch(void);
 
+/* True while the HELP in force is one tag_alert_init() resumed from NVS after a
+ * reset (no press in this boot raised it). `help status` shows it. */
+bool tag_alert_resumed(void);
+
 /* Runner-side: fills *a if a TX is due now. Caller transmits, then calls
  * tag_alert_sent(). short_addr is the runner's current ctx.short_addr
  * (UWB_ADDR_UNASSOC before joining), copied into orig_addr verbatim. */
