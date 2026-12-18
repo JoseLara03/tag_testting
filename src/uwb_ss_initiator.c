@@ -277,7 +277,7 @@ int uwb_read_level_min(int16_t *level_dbm10)
 
 #ifdef CONFIG_TAG_MPOLL_TRACE
 /* ---- Step-timing trace (T1 of the TWR hardening plan) ---- */
-#include <nrf.h>
+#include <nrfx.h>   /* pulls in the MDK (NRF_SPIM_Type); <nrf.h> is not on the NCS 3.2.4 include path */
 
 static struct mpoll_trace tr_state;
 static struct k_spinlock  tr_lock;
