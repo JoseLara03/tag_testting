@@ -26,6 +26,7 @@
 #include "blink_frame.h"
 
 #include <zephyr/kernel.h>
+#include <zephyr/logging/log.h>
 #include <string.h>
 #include <errno.h>
 #include <stdio.h>
@@ -167,7 +168,10 @@ static void cb_rxok(const dwt_cb_data_t *d)
 
             /* The data too, before the re-arm: read after dwt_rxenable() the
              * upper bytes of resp_tx came back corrupted (mp ts, 2026-12-18:
-             * low 16 bits right, the rest garbage). */
+             * low 16 bits right, the rest garbage). RTT diagnostic: the
+             * buffer is pre-filled with 0xA5, so bytes the SPI read never
+             * wrote show up as A5 in the trace instead of as stale data. */
+            memset(c->data, 0xA5, sizeof(c->data));
             dwt_readrxdata(c->data, len, 0);
             (void)dwt_rxenable(DWT_START_RX_IMMEDIATE);
             /* Byte compares only: type 0xF4 at [9], dest (LE) at [5..6]. A
@@ -288,6 +292,10 @@ static struct k_thread ss_twr_tid;
 #define MPOLL_TAIL_UUS        700U   /* window kept open after the last response is due */
 #define MPOLL_CLEAR_MASK  (DWT_INT_TXFRS_BIT_MASK | SYS_STATUS_ALL_RX_GOOD | \
                            SYS_STATUS_ALL_RX_TO | SYS_STATUS_ALL_RX_ERR)
+
+LOG_MODULE_REGISTER(mpoll, LOG_LEVEL_INF);
+
+extern volatile uint32_t deca_spi_read_errs;   /* platform/deca_spi.c */
 
 /* Raw timestamps of the last completed exchange, for `mp ts` (bench diagnostic). */
 static struct uwb_mpoll_trace mp_trace;
@@ -438,6 +446,23 @@ int uwb_mpoll_exchange(uint16_t my_addr, const uint16_t *addr, uint8_t n,
         }
     }
     ret = answered;
+#ifdef CONFIG_LOG
+    /* RTT diagnostic (rtt.conf build only): one line per exchange, then one
+     * per captured frame with its raw bytes and the range it gave. */
+    LOG_INF("MP n=%u gap=%u ncap=%u ans=%d tx=%08x spierr=%u", n, gap_us, ncap,
+            answered, poll_tx_ts, deca_spi_read_errs);
+    for (uint8_t c = 0; c < ncap && c < MPOLL_MAX; c++) {
+        const struct mp_capture *cap = &mp_cap[c];
+        const uint8_t *b = cap->data;
+
+        LOG_INF(" c%u len=%u rx=%08x coff=%d", c, cap->len, cap->rx_ts_lo32, cap->clk_off);
+        LOG_HEXDUMP_INF(b, cap->len, " data");
+    }
+    for (uint8_t i = 0; i < n; i++) {
+        LOG_INF(" i%u a=%04x ok=%d mm=%d", i, addr[i], out[i].ok,
+                out[i].ok ? (int)(out[i].range_m * 1000.0f) : -1);
+    }
+#endif
     {
         k_spinlock_key_t key = k_spin_lock(&mp_trace_lock);
 

@@ -33,12 +33,15 @@
 #include "blink_cfg.h"
 #include "uwb_dl.h"
 #include "tag_ui.h"
+#include <zephyr/logging/log.h>
 #include <zephyr/kernel.h>
 #include <zephyr/random/random.h>
 #include <string.h>
 #include <errno.h>
 
 /* Interrupt mask for beacon/grant RX; mirrors INT_RX_PHASE in uwb_ss_initiator.c. */
+LOG_MODULE_REGISTER(runner, LOG_LEVEL_INF);
+
 #define INT_RX_PHASE  (DWT_INT_RXFCG_BIT_MASK | DWT_INT_RXFTO_BIT_MASK | \
                        DWT_INT_RXPTO_BIT_MASK  | SYS_STATUS_ALL_RX_ERR)
 
@@ -451,6 +454,7 @@ static int discovery_round_end(void)
     uint8_t  heard = 0, valid = 0;
 
     anchor_tab_round_end(&atab);
+    LOG_INF("ROUND end t=%u", uwb_radio_now_ms());
     for (int i = 0; i < ANCHOR_TAB_MAX; i++) {
         if (atab.e[i].valid) {
             valid++;
@@ -937,6 +941,8 @@ static void runner_fn(void *p1, void *p2, void *p3)
                                    &adl, &adl_len) == 0) {
                     anchor_tab_heard(&atab, asrc, ab.hop, ab.x_mm, ab.y_mm,
                                      ab.z_mm, lvl);
+                    LOG_INF("ABCN a=%04x h=%u lvl=%d off=%u t=%u", asrc, ab.hop, lvl,
+                            (unsigned)ab.tx_offset_hi32, uwb_radio_now_ms());
                 }
             }
 

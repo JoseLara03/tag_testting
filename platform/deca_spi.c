@@ -21,6 +21,11 @@
 
 static const struct device *const spi_dev = DEVICE_DT_GET(DT_NODELABEL(spi1));
 
+/* RTT diagnostic: readfromspi() calls whose spi_transceive() failed. The
+ * Decawave API discards that return value, so a failed read leaves stale bytes
+ * in the caller's buffer with no error anywhere else. */
+volatile uint32_t deca_spi_read_errs;
+
 /*
  * CS is described in the board DTS as:
  *   cs-gpios = <&gpio0 11 GPIO_ACTIVE_LOW>;
@@ -138,6 +143,9 @@ int readfromspi(uint16_t headerLength, uint8_t *headerBuffer,
     k_mutex_lock(&spi_mutex, K_FOREVER);
     ret = spi_transceive(spi_dev, current_cfg, &tx, &rx);
     k_mutex_unlock(&spi_mutex);
+    if (ret != 0) {
+        deca_spi_read_errs++;     /* RTT diagnostic: a read that failed (e.g. in ISR) */
+    }
 
     return ret;
 }
