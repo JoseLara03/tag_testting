@@ -279,19 +279,39 @@ int uwb_read_level_min(int16_t *level_dbm10)
 /* ---- Step-timing trace (T1 of the TWR hardening plan) ---- */
 #include <nrfx.h>   /* pulls in the MDK (NRF_SPIM_Type); <nrf.h> is not on the NCS 3.2.4 include path */
 
+#include <cmsis_core.h>   /* DWT->CYCCNT */
+
 static struct mpoll_trace tr_state;
 static struct k_spinlock  tr_lock;
 static bool                tr_ready;
 
+/* k_cycle_get_32() is the 32768 Hz RTC on this part (30.5 us per tick, and
+ * sys_clock_hw_cycles_per_sec() / 1e6 == 0): useless for steps of tens of
+ * microseconds. The trace uses the Cortex-M4 DWT cycle counter instead
+ * (64 MHz core clock, wraps every ~67 s, the core subtracts unsigned). */
+#define TR_CYC_PER_US (SystemCoreClock / 1000000u)
+
+static inline uint32_t tr_cycles(void)
+{
+    return DWT->CYCCNT;
+}
+
+static void tr_init_locked(void)
+{
+    CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;
+    DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;
+    mpoll_trace_init(&tr_state, TR_CYC_PER_US);
+    tr_ready = true;
+}
+
 void uwb_trace_mark(uint8_t tag)
 {
-    uint32_t cyc = k_cycle_get_32();   /* stamp first: the lock is not part of the step */
     k_spinlock_key_t key = k_spin_lock(&tr_lock);
 
     if (!tr_ready) {
-        mpoll_trace_init(&tr_state, sys_clock_hw_cycles_per_sec() / 1000000u);
-        tr_ready = true;
+        tr_init_locked();
     }
+    uint32_t cyc = tr_cycles();   /* after the lock: the counter is enabled by then */
     mpoll_trace_mark(&tr_state, tag, cyc);
     k_spin_unlock(&tr_lock, key);
 }
@@ -301,8 +321,7 @@ void uwb_trace_get(struct mpoll_trace *out)
     k_spinlock_key_t key = k_spin_lock(&tr_lock);
 
     if (!tr_ready) {
-        mpoll_trace_init(&tr_state, sys_clock_hw_cycles_per_sec() / 1000000u);
-        tr_ready = true;
+        tr_init_locked();
     }
     *out = tr_state;
     k_spin_unlock(&tr_lock, key);
@@ -321,17 +340,29 @@ void uwb_trace_reset(void)
 /* 0xC0000 is the first CIA diagnostics register (IP_TOA_LO): header 0x58 0x00
  * is "read, extended address, file 0x0C, offset 0". 128 bytes of it cost the
  * same as the 108-byte bursts dwt_readdiagnostics() issues. */
-int uwb_trace_spi_probe(uint32_t *us_128b, uint32_t *spim_freq_reg)
+int uwb_trace_spi_probe(uint32_t *us_128b, uint32_t *us_4b, uint32_t *spim_freq_reg)
 {
     static uint8_t buf[128];
     uint8_t hdr[2] = { 0x58u, 0x00u };
-    uint32_t t0 = k_cycle_get_32();
-    int ret = readfromspi(2, hdr, sizeof(buf), buf);
-    uint32_t t1 = k_cycle_get_32();
+    k_spinlock_key_t key = k_spin_lock(&tr_lock);
 
-    *us_128b = (uint32_t)(((uint64_t)(t1 - t0) * 1000000ULL) / sys_clock_hw_cycles_per_sec());
+    if (!tr_ready) {
+        tr_init_locked();
+    }
+    k_spin_unlock(&tr_lock, key);
+
+    /* A 4-byte read is almost all per-transaction overhead (mutex, driver,
+     * CS); 128 B minus 4 B is the bus rate. */
+    uint32_t t0 = tr_cycles();
+    int ret = readfromspi(2, hdr, sizeof(buf), buf);
+    uint32_t t1 = tr_cycles();
+    int ret4 = readfromspi(2, hdr, 4, buf);
+    uint32_t t2 = tr_cycles();
+
+    *us_128b = (t1 - t0) / TR_CYC_PER_US;
+    *us_4b   = (t2 - t1) / TR_CYC_PER_US;
     *spim_freq_reg = ((NRF_SPIM_Type *)DT_REG_ADDR(DT_NODELABEL(spi1)))->FREQUENCY;
-    return ret;
+    return ret != 0 ? ret : ret4;
 }
 #endif /* CONFIG_TAG_MPOLL_TRACE */
 

@@ -191,10 +191,12 @@ static bool cmd_mp(const char *buf)
 		return true;
 	}
 	if (strcmp(buf, "mp spi") == 0) {
-		uint32_t us = 0, freq = 0;
-		int ret = uwb_trace_spi_probe(&us, &freq);
+		uint32_t us = 0, us4 = 0, freq = 0;
+		int ret = uwb_trace_spi_probe(&us, &us4, &freq);
 
 		snprintf(msg, sizeof(msg), "SPI128 %u us r%d\n", (unsigned)cap_u(us, 99999u), ret);
+		ble_log_send(msg);
+		snprintf(msg, sizeof(msg), "SPI4 %u us\n", (unsigned)cap_u(us4, 99999u));
 		ble_log_send(msg);
 		snprintf(msg, sizeof(msg), "FREQ %08x\n", (unsigned)freq);
 		ble_log_send(msg);

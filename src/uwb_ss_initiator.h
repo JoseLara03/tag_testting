@@ -119,7 +119,7 @@ void uwb_trace_get(struct mpoll_trace *out);
 void uwb_trace_reset(void);
 /* `mp spi`: time one 128-byte SPI read of the CIA diagnostics block and read
  * SPIM1's FREQUENCY register. Returns -errno on a failed transfer. */
-int  uwb_trace_spi_probe(uint32_t *us_128b, uint32_t *spim_freq_reg);
+int  uwb_trace_spi_probe(uint32_t *us_128b, uint32_t *us_4b, uint32_t *spim_freq_reg);
 #define TRACE_T(tag) uwb_trace_mark((uint8_t)(tag))
 #else
 #define TRACE_T(tag) do { } while (0)
