@@ -21,6 +21,16 @@ config TAG_MPOLL_TRACE
 
 	  Off in production. rtt.conf turns it on.
 
+config TAG_DW_SPI_POLLED
+	bool "Polled register-level SPIM1 driver for the DW3000"
+	default y
+	help
+	  readfromspi()/writetospi() drive NRF_SPIM1 directly (EasyDMA, busy
+	  wait, no semaphore) instead of Zephyr's spi_transceive(), cutting the
+	  ~77 us per-transaction overhead to a few us and making the path
+	  ISR-safe. Short transfers run under irq_lock(). Say n to restore the
+	  Zephyr SPI driver path unchanged.
+
 endmenu
 
 source "Kconfig.zephyr"

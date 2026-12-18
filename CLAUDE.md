@@ -118,6 +118,14 @@ publishes. Full results and open items: `ANCLA_ESP32S3/docs/twr-bench-plans1-3.m
 - Antenna delays are not calibrated for TWR at PLEN_256 (`CAL 16141/16141` is from the TDoA era); ranges carry per-anchor
   biases of up to +1.25 m. Calibrate before reading any accuracy figure.
 
+- **Polled DW3000 SPI (`CONFIG_TAG_DW_SPI_POLLED`, default y; BUILT, NOT run on hardware).** Zephyr's `spi_transceive()` cost ~77 us per
+  transaction (4 B read 77 us, 128 B read 109 us; SPIM1 is 8 MHz, the bus is not the limit), ~7 transactions per RX frame. `platform/deca_spi.c`
+  now drives `NRF_SPIM1` directly (EasyDMA, busy wait on `EVENTS_END`, CS by GPIO P0.11; `&spi1` stays in the DTS only for pinctrl and
+  is never asked to transfer). Transactions <= 48 B run under `irq_lock()` (~55 us worst at 8 MHz, ~100 us at 4 MHz); longer ones are
+  32-byte DMA chunks with interrupts on, guarded by a busy flag (a SPI call from the ISR meanwhile returns `-EBUSY` and counts in
+  `deca_spi_busy_drops`). Threads serialise on `spi_mutex`; the ISR path takes no mutex. Init 4 MHz, "fast" 8 MHz. Anomaly 58/198 do not
+  apply to SPIM1 on nRF52833. Revert with `CONFIG_TAG_DW_SPI_POLLED=n` (original Zephyr path kept under `#else`).
+
 ## 2026-11-20: tag downlink, phase 3 (proto 6) -- host-tested, image build-verified, NOT run on hardware
 
 **Branch `feat/tag-downlink`** (cut from `tdoa`). Gateway/edge side, spec and plan live in the ANCLA_ESP32S3 repo
