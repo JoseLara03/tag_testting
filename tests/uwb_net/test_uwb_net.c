@@ -1156,6 +1156,83 @@ static void test_dl_survives_rejoin(void)
     CHECK(c.dl.moving_sf == 3 && c.dl.static_sf == 10 && c.dl.act_seq == 7);
 }
 
+/* ---- hardening T6: a still tag in a TWR cell keeps its seat ---- */
+
+static void test_twr_static_skip_capped_at_10(void)
+{
+	struct uwb_net_ctx c;
+
+	uwb_net_reset_tier_params();
+	to_ranging(&c, UWB_TIER_IDLE);
+	c.blink_mode = false;                                 /* TWR cell */
+	CHECK(UWB_TWR_STATIC_SKIP_CAP == 10u);
+	CHECK(uwb_net_effective_skip(&c, UWB_TIER_IDLE) == 10u);
+	/* MOVING is untouched: every superframe. */
+	CHECK(uwb_net_effective_skip(&c, UWB_TIER_FAST) == 1u);
+	/* A configured value under the cap passes through; one over it is capped,
+	 * and UWB_LISTEN_SKIP_CAP still applies first. */
+	struct uwb_tier_params p = { 4u, 1u };
+	uwb_net_set_tier_params(UWB_TIER_IDLE, &p);
+	CHECK(uwb_net_effective_skip(&c, UWB_TIER_IDLE) == 4u);
+	p.listen_skip = 300u;
+	uwb_net_set_tier_params(UWB_TIER_IDLE, &p);
+	CHECK(uwb_net_effective_skip(&c, UWB_TIER_IDLE) == 10u);
+	uwb_net_reset_tier_params();
+}
+
+/* BLINK keeps today's value: the tier table's 25 (the cadence there comes from
+ * the gateway's CONFIG_SET, not from this cap). */
+static void test_blink_static_skip_unchanged(void)
+{
+	struct uwb_net_ctx c;
+
+	uwb_net_reset_tier_params();
+	to_ranging(&c, UWB_TIER_IDLE);
+	c.blink_mode = true;
+	CHECK(uwb_net_effective_skip(&c, UWB_TIER_IDLE) == 25u);
+	CHECK(uwb_net_effective_skip(&c, UWB_TIER_IDLE) ==
+	      uwb_net_tier_listen_skip(UWB_TIER_IDLE));
+	CHECK(uwb_net_effective_skip(&c, UWB_TIER_FAST) == 1u);
+}
+
+/* 200 superframes of a still tag waking every effective skip, against a
+ * gateway that ages the lease once per superframe and reloads it on a
+ * KEEPALIVE: the seat is never lost, and every renewal lands with at least two
+ * further wakes of margin left on the gateway's side. */
+static void test_twr_static_renews_before_lease_half(void)
+{
+	struct uwb_net_ctx c;
+
+	uwb_net_reset_tier_params();
+	to_ranging(&c, UWB_TIER_IDLE);
+	c.blink_mode = false;
+
+	uint32_t skip = uwb_net_effective_skip(&c, UWB_TIER_IDLE);
+	uint32_t fc = c.frame_counter;
+	int32_t  gw_lease = UWB_NET_LEASE_SF;
+	int      renewals = 0;
+
+	for (uint32_t sf = skip; sf <= 200u; sf += skip) {
+		fc += skip;
+		gw_lease -= (int32_t)skip;
+		CHECK(gw_lease > 0);                           /* seat never reclaimed */
+		/* The gateway names an IDLE tag every 25th superframe (UWB_NET_PERIOD_IDLE);
+		 * a tag waking every 10th meets that slot every 50. */
+		bool named = (fc % UWB_NET_PERIOD_IDLE) == 0u;
+		struct uwb_net_event b = ev_beacon(fc, named, 0);
+		uint32_t a = uwb_net_handle(&c, &b);
+
+		CHECK(c.state == UWB_ST_RANGING);
+		if (a & UWB_ACT_SEND_KEEPALIVE) {
+			CHECK(gw_lease >= (int32_t)(2u * skip));   /* margin of two wakes */
+			CHECK(c.lease_remaining == UWB_NET_LEASE_SF);
+			gw_lease = UWB_NET_LEASE_SF;
+			renewals++;
+		}
+	}
+	CHECK(renewals >= 4);                              /* ~every 40 superframes */
+}
+
 int main(void)
 {
     test_proto_ver_matches_frame_module();
@@ -1190,6 +1267,9 @@ int main(void)
     test_grant_seeds_the_gap_clock();
     test_gap_survives_frame_counter_wrap();
     test_discover_absent_from_map_keeps_seat();
+    test_twr_static_skip_capped_at_10();
+    test_blink_static_skip_unchanged();
+    test_twr_static_renews_before_lease_half();
     printf(g_fail ? "FAILED %d\n" : "OK\n", g_fail);
     return g_fail ? 1 : 0;
 }

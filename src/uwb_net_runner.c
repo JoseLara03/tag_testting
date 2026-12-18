@@ -808,9 +808,6 @@ static void runner_fn(void *p1, void *p2, void *p3)
 
         bool scanning = (ctx.state == UWB_ST_SCAN);
 
-        struct uwb_tier_params tp;
-        uwb_net_get_tier_params(ctx.tier, &tp);
-
         if (scanning) {
             /* Out of coverage there is no prediction to aim at: the probe is
              * always a full superframe and the ladder owns how often it runs. */
@@ -820,10 +817,11 @@ static void runner_fn(void *p1, void *p2, void *p3)
              * which may skip whole superframes; beacon_track's single-
              * superframe plan is only used until that reference exists. */
             /* In a BLINK cell the cadence is the gateway-configured period of
-             * the current state (MOVING = FAST); TWR keeps the tier table. */
+             * the current state (MOVING = FAST); TWR keeps the tier table,
+             * with the STATIC skip capped (uwb_net_effective_skip(), T6). */
             uint16_t lskip = ctx.blink_mode
                 ? uwb_dl_listen_skip(&ctx.dl, ctx.tier == UWB_TIER_FAST)
-                : tp.listen_skip;
+                : uwb_net_effective_skip(&ctx, ctx.tier);
             beacon_sched_plan(&sched, lskip,
                               &bt_arm_ms, &bt_window_ms, &eff_skip);
         }

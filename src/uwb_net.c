@@ -90,6 +90,18 @@ void uwb_net_get_tier_params(uwb_tier_t t, struct uwb_tier_params *out)
     }
 }
 
+uint16_t uwb_net_effective_skip(const struct uwb_net_ctx *c, uwb_tier_t t)
+{
+    struct uwb_tier_params tp;
+
+    uwb_net_get_tier_params(t, &tp);   /* applies UWB_LISTEN_SKIP_CAP, never 0 */
+    if (c != NULL && !c->blink_mode && t == UWB_TIER_IDLE &&
+        tp.listen_skip > UWB_TWR_STATIC_SKIP_CAP) {
+        return UWB_TWR_STATIC_SKIP_CAP;
+    }
+    return tp.listen_skip;
+}
+
 /* ---- sweep gate (see uwb_net.h) ---- */
 
 void uwb_sweep_gate_init(struct uwb_sweep_gate *g)

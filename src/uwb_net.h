@@ -229,6 +229,7 @@ void uwb_net_get_tier_params(uwb_tier_t t, struct uwb_tier_params *out);
 /* Restore the compiled-in defaults (`pwr tier def`). */
 void uwb_net_reset_tier_params(void);
 
+
 /* Tier hysteresis (design §6.2). The LIS2HH12's own ACT_DUR gives a ~5 s
  * inactivity window, but the *activity* edge is immediate, so without this a
  * person shifting in a chair flaps the tag into FAST and back. */
@@ -371,6 +372,30 @@ struct uwb_net_ctx {
 
 void     uwb_net_init(struct uwb_net_ctx *c, const uint8_t eui[8]);
 uint32_t uwb_net_handle(struct uwb_net_ctx *c, const struct uwb_net_event *ev);
+
+/* Ceiling on the STATIC (UWB_TIER_IDLE) listen_skip in a TWR cell, hardening
+ * plan T6. In a TWR cell nothing but the beacon and the tag's own KEEPALIVE
+ * hold the seat, and a still tag waking every 25 superframes (the IDLE tier
+ * period) renews at lease/2 with only ~12 superframes of gateway lease left;
+ * one missed wake and the seat is gone (bench 2026-12-18: RESCAN seat, AB 0 0,
+ * `pwr fast on` as the workaround). With 10 the renewal fires with >= 28
+ * superframes (two further wakes and then some) still on the clock, at the
+ * cost of a tag that listens every ~2 s while still. Interim: plan 5 replaces
+ * it with the real cadences. A BLINK cell is not touched (its period comes
+ * from the gateway's CONFIG_SET, see uwb_dl_listen_skip()). */
+#define UWB_TWR_STATIC_SKIP_CAP  10u
+
+/* The listen_skip the runner uses for tier `t` in the cell `c` is in: the tier
+ * table's value with UWB_LISTEN_SKIP_CAP applied (uwb_net_get_tier_params())
+ * and, when the cell is TWR (!c->blink_mode) and t is UWB_TIER_IDLE, also
+ * UWB_TWR_STATIC_SKIP_CAP. Pure.
+ *
+ * Where the tag learns the cell mode: ctx.blink_mode is the tag's own
+ * persisted `blink on|off` setting, refreshed from blink_cfg every superframe
+ * (a tag in TWR mode belongs in a TWR cell by deployment, `anchor cell twr` on
+ * the gateway); it is NOT read from the beacon. It is valid from boot, so
+ * before the first beacon the cap already applies (the safe case). */
+uint16_t uwb_net_effective_skip(const struct uwb_net_ctx *c, uwb_tier_t t);
 
 /* Motion state -> the tier the runner should actually use. Call once per
  * superframe with the raw INT1-derived motion state and a monotonic ms clock;
