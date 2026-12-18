@@ -9,7 +9,7 @@
 #define MPOLL_MAX               4
 #define MPOLL_BASE_UUS          1000u
 #define MPOLL_RESP_AIRTIME_NS   498066u
-#define MPOLL_GAP_US_DEFAULT    300u  /* bench 2026-12-18: 60 lost the response after each captured one */
+#define MPOLL_GAP_US_DEFAULT    800u  /* bench 2026-12-18: the polled capture needs >300 us to re-arm; 800 gave 3-4 of 4 */
 #define MPOLL_GAP_US_MIN        40u
 #define MPOLL_GAP_US_MAX        2000u
 #define MPOLL_RANGE_NONE        0xFFFFu

@@ -288,7 +288,7 @@ static struct k_thread ss_twr_tid;
 #define MPOLL_RESP_SHR_UUS    262U
 #define MPOLL_PHR_UUS          22U
 #define MPOLL_BYTE_UUS         10U
-#define MPOLL_RX_MARGIN_UUS   100U   /* RX is on this long before the first preamble */
+#define MPOLL_RX_MARGIN_UUS   250U   /* RX is on this long before the first preamble (100 lost ~half of index 0 on the bench) */
 #define MPOLL_TAIL_UUS        700U   /* window kept open after the last response is due */
 #define MPOLL_CLEAR_MASK  (DWT_INT_TXFRS_BIT_MASK | SYS_STATUS_ALL_RX_GOOD | \
                            SYS_STATUS_ALL_RX_TO | SYS_STATUS_ALL_RX_ERR)
