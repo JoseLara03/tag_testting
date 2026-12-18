@@ -44,6 +44,32 @@ with `git stash apply <tag>`). The other feature branches were already contained
 in `tdoa` and were deleted. Older mentions of `master` or
 `feat/rtls-scale-tdoa` below mean history that now lives in `tdoa`.
 
+## 2026-12-18: first TWR bench run (branch `feat/twr-product`, `73b2c88`)
+
+The 1-hop TWR chain works on hardware: passive ABCN discovery -> multi-poll -> `pos_solve()` -> POS7 -> the gateway
+publishes. Full results and open items: `ANCLA_ESP32S3/docs/twr-bench-plans1-3.md` section "Resultados de banco,
+2026-12-18"; what is still wrong is the hardening plan `ANCLA_ESP32S3/docs/superpowers/plans/2026-12-18-twr-hardening.md`.
+- **Never do SPI to the DW3000 from the GPIO ISR for anything longer than what `dwt_isr()` itself reads.** The first
+  multi-poll captured each RESP7 inside the ISR callback; RTT showed `spi_nrfx_spim: Timeout waiting for transfer
+  complete` on every exchange, the timeout blocked the ISR through the following responses, and the reads it finished
+  left stale bytes (all ranges 0 or saturated, `pos_solve()` refused every fix). `uwb_mpoll_exchange()` now masks the
+  DW3000 line and polls `SYS_STATUS` from the runner thread (the `cal_run.c` pattern), reading timestamp, clock offset
+  and data before re-arming (`f5da262`). The ISR capture path (`cb_rxok` under `mp_window`) is dead code now.
+- **The tag needs > 1 ms between two frames it must both receive.** Multi-poll gap default 800 us (`MPOLL_GAP_US_DEFAULT`;
+  60 and 300 lost every other response); ABCN slots heard back to back only >= 2 slots (3.7 ms) apart. Speeding this up
+  (CIA diagnostics read, SPIM1 transaction cost) is in the hardening plan.
+- RX opens 250 uus (`MPOLL_RX_MARGIN_UUS`, was 100) before the first response preamble; with 100, index 0 was lost about
+  half the time.
+- **Diagnostics added (temporary, remove or gate before production):** `rtt.conf` build with `LOG_INF` traces of every
+  ABCN heard, every multi-poll (raw RESP7 bytes, ranges, failed SPI reads `deca_spi_read_errs`); NUS `mp ts` (raw
+  timestamps of the last exchange); `pwr fast on|off` (keep the MOVING state while still, so a TWR cell keeps naming the
+  tag every superframe; not persistent). Build the RTT image with
+  `west build -b nRF52833_tag -d build_rtt -- "-DEXTRA_CONF_FILE=rtt.conf"` and read it with a J-Link (JLinkRTTViewer).
+- In a TWR cell a still tag drops to IDLE, is named every 25 superframes and renews its lease on the deadline (`RESCAN
+  seat`), and the coverage ladder then stops discovery (`ab` -> `AB 0 0`). Bench: `pwr fast on`. Real fix: plan 5.
+- Antenna delays are not calibrated for TWR at PLEN_256 (`CAL 16141/16141` is from the TDoA era); ranges carry per-anchor
+  biases of up to +1.25 m. Calibrate before reading any accuracy figure.
+
 ## 2026-11-20: tag downlink, phase 3 (proto 6) -- host-tested, image build-verified, NOT run on hardware
 
 **Branch `feat/tag-downlink`** (cut from `tdoa`). Gateway/edge side, spec and plan live in the ANCLA_ESP32S3 repo
