@@ -286,6 +286,18 @@ static struct k_thread ss_twr_tid;
 #define MPOLL_CLEAR_MASK  (DWT_INT_TXFRS_BIT_MASK | SYS_STATUS_ALL_RX_GOOD | \
                            SYS_STATUS_ALL_RX_TO | SYS_STATUS_ALL_RX_ERR)
 
+/* Raw timestamps of the last completed exchange, for `mp ts` (bench diagnostic). */
+static struct uwb_mpoll_trace mp_trace;
+static struct k_spinlock      mp_trace_lock;
+
+void uwb_mpoll_trace_get(struct uwb_mpoll_trace *out)
+{
+    k_spinlock_key_t key = k_spin_lock(&mp_trace_lock);
+
+    *out = mp_trace;
+    k_spin_unlock(&mp_trace_lock, key);
+}
+
 int uwb_mpoll_exchange(uint16_t my_addr, const uint16_t *addr, uint8_t n,
                        uint16_t gap_us, struct mpoll_resp out[])
 {
@@ -392,6 +404,7 @@ int uwb_mpoll_exchange(uint16_t my_addr, const uint16_t *addr, uint8_t n,
     uint32_t poll_tx_ts = dwt_readtxtimestamplo32();
     uint8_t  ncap       = mp_ncap;
     int      answered   = 0;
+    struct uwb_mpoll_trace tr = { .poll_tx = poll_tx_ts };
 
     for (uint8_t c = 0; c < ncap && c < MPOLL_MAX; c++) {
         const struct mp_capture *cap = &mp_cap[c];
@@ -401,6 +414,14 @@ int uwb_mpoll_exchange(uint16_t my_addr, const uint16_t *addr, uint8_t n,
         if (twr_resp_parse(cap->data, cap->len, &src, &dest, &poll_rx_lo32,
                            &resp_tx_lo32, &quality) != 0 || dest != my_addr) {
             continue;
+        }
+        if (tr.n < MPOLL_MAX) {
+            tr.e[tr.n].src     = src;
+            tr.e[tr.n].rx      = cap->rx_ts_lo32;
+            tr.e[tr.n].poll_rx = poll_rx_lo32;
+            tr.e[tr.n].resp_tx = resp_tx_lo32;
+            tr.e[tr.n].clk_off = cap->clk_off;
+            tr.n++;
         }
         for (uint8_t i = 0; i < n; i++) {
             if (addr[i] == src && !out[i].ok) {
@@ -414,6 +435,12 @@ int uwb_mpoll_exchange(uint16_t my_addr, const uint16_t *addr, uint8_t n,
         }
     }
     ret = answered;
+    {
+        k_spinlock_key_t key = k_spin_lock(&mp_trace_lock);
+
+        mp_trace = tr;
+        k_spin_unlock(&mp_trace_lock, key);
+    }
 
 restore:
     /* uwb_radio_owner PHY-state contract: leave the timing registers as the

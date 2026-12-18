@@ -84,6 +84,20 @@ void     uwb_mpoll_stats_reset(void);
 void     uwb_mpoll_note(uint8_t n_polled, uint8_t ok_mask);
 void     uwb_mpoll_note_solve(uint32_t us);
 
+/* Raw timestamps of the last completed multi-poll (bench diagnostic, `mp ts`):
+ * the tag's poll TX, and per captured RESP7 the tag's RX plus what the anchor
+ * reported. All low 32 bits of the 40-bit DTU clocks. */
+struct uwb_mpoll_trace {
+    uint32_t poll_tx;
+    uint8_t  n;
+    struct {
+        uint16_t src;
+        uint32_t rx, poll_rx, resp_tx;
+        int32_t  clk_off;
+    } e[MPOLL_MAX];
+};
+void     uwb_mpoll_trace_get(struct uwb_mpoll_trace *out);
+
 /* Transmit one TDoA BLINK (0xF0) with the tag's granted short address -- the
  * same address its POS frames use, which is how the gateway resolves a stable
  * Tid from its seat table. Same call contract as position_publish7(): runner

@@ -101,6 +101,9 @@ static void cmd_tier(const char *arg)
  * NUL for the NUS limit:
  *   "mp"            -> "MP<i> <ok>/<miss>" per index, then "SOL <n>" and
  *                      "us <min>/<mean>/<max>" (pos_solve() time)
+ *   "mp ts"         -> raw timestamps of the last exchange (T poll TX; per
+ *                      response S src+clk_off, R tag RX, A anchor poll RX,
+ *                      B anchor resp TX; low 32 bits, hex)
  *   "mp rst"        -> clear the statistics
  *   "mp gap <us>"   -> gap between responses (MPOLL_GAP_US_MIN..MAX)
  *   "mp raw on|off" -> publish unsolved ranges (RAW POS7) */
@@ -134,6 +137,25 @@ static bool cmd_mp(const char *buf)
 				 (unsigned)cap_u(s.solve_min_us, 9999u),
 				 (unsigned)cap_u((uint32_t)(s.solve_sum_us / s.solve_n), 9999u),
 				 (unsigned)cap_u(s.solve_max_us, 9999u));
+			ble_log_send(msg);
+		}
+		return true;
+	}
+	if (strcmp(buf, "mp ts") == 0) {
+		static struct uwb_mpoll_trace t;   /* BT RX thread only */
+
+		uwb_mpoll_trace_get(&t);
+		snprintf(msg, sizeof(msg), "T %08x n%u\n", (unsigned)t.poll_tx, (unsigned)t.n);
+		ble_log_send(msg);
+		for (unsigned i = 0; i < t.n && i < MPOLL_MAX; i++) {
+			snprintf(msg, sizeof(msg), "S%u %04x %d\n", i, (unsigned)t.e[i].src,
+				 (int)t.e[i].clk_off);
+			ble_log_send(msg);
+			snprintf(msg, sizeof(msg), "R%u %08x\n", i, (unsigned)t.e[i].rx);
+			ble_log_send(msg);
+			snprintf(msg, sizeof(msg), "A%u %08x\n", i, (unsigned)t.e[i].poll_rx);
+			ble_log_send(msg);
+			snprintf(msg, sizeof(msg), "B%u %08x\n", i, (unsigned)t.e[i].resp_tx);
 			ble_log_send(msg);
 		}
 		return true;
