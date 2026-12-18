@@ -101,7 +101,7 @@ static void cmd_tier(const char *arg)
  * NUL for the NUS limit:
  *   "mp"            -> "MP<i> <ok>/<miss>" per index, then "SOL <n>" and
  *                      "us <min>/<mean>/<max>" (pos_solve() time)
- *   "mp ts"         -> raw timestamps of the last exchange (T poll TX; per
+ *   "mp ts"         -> (CONFIG_TAG_MPOLL_TRACE) raw timestamps of the last exchange (T poll TX; per
  *                      response S src+clk_off, R tag RX, A anchor poll RX,
  *                      B anchor resp TX; low 32 bits, hex)
  *   "mp tr"         -> (CONFIG_TAG_MPOLL_TRACE) per-step receive timing,
@@ -148,6 +148,7 @@ static bool cmd_mp(const char *buf)
 		}
 		return true;
 	}
+#ifdef CONFIG_TAG_MPOLL_TRACE
 	if (strcmp(buf, "mp ts") == 0) {
 		static struct uwb_mpoll_trace t;   /* BT RX thread only */
 
@@ -167,7 +168,6 @@ static bool cmd_mp(const char *buf)
 		}
 		return true;
 	}
-#ifdef CONFIG_TAG_MPOLL_TRACE
 	if (strcmp(buf, "mp tr") == 0) {
 		static struct mpoll_trace tr;   /* BT RX thread only */
 		bool any = false;

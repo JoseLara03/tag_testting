@@ -42,8 +42,9 @@ int uwb_read_level_min(int16_t *level_dbm10);
 /* One multi-poll exchange: a single MPOL (0xE3) addressed to the `n` anchors in
  * `addr[]` (1..MPOLL_MAX, in poll order), each asked to answer at the delay
  * mpoll_delays() gives its index with `gap_us` between responses. Captures up
- * to `n` RESP7 (0xF4) frames in the RX callback (ISR context, immediate RX
- * re-arm) and computes one SS-TWR range per anchor that answered.
+ * to `n` RESP7 (0xF4) frames by polling SYS_STATUS from the calling thread (DW
+ * line masked, immediate RX re-arm after each frame; no SPI from the ISR) and
+ * computes one SS-TWR range per anchor that answered.
  *
  * out[0..n-1]: ok=false/range 0 for an anchor that stayed silent. Returns the
  * number that answered, or -errno (-EINVAL bad argument, -EIO the poll could
@@ -90,9 +91,11 @@ void     uwb_mpoll_stats_reset(void);
 void     uwb_mpoll_note(uint8_t n_polled, uint8_t ok_mask);
 void     uwb_mpoll_note_solve(uint32_t us);
 
-/* Raw timestamps of the last completed multi-poll (bench diagnostic, `mp ts`):
- * the tag's poll TX, and per captured RESP7 the tag's RX plus what the anchor
- * reported. All low 32 bits of the 40-bit DTU clocks. */
+/* Raw timestamps of the last completed multi-poll (bench diagnostic, `mp ts`;
+ * CONFIG_TAG_MPOLL_TRACE only): the tag's poll TX, and per captured RESP7 the
+ * tag's RX plus what the anchor reported. All low 32 bits of the 40-bit DTU
+ * clocks. */
+#ifdef CONFIG_TAG_MPOLL_TRACE
 struct uwb_mpoll_trace {
     uint32_t poll_tx;
     uint8_t  n;
@@ -103,6 +106,7 @@ struct uwb_mpoll_trace {
     } e[MPOLL_MAX];
 };
 void     uwb_mpoll_trace_get(struct uwb_mpoll_trace *out);
+#endif
 
 /* ---- Step-timing trace (CONFIG_TAG_MPOLL_TRACE only) ----
  * TRACE_T(tag) stamps k_cycle_get_32() against `tag` (enum mpoll_trace_tag);

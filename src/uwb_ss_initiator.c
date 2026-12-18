@@ -27,7 +27,9 @@
 #include "deca_spi.h"
 
 #include <zephyr/kernel.h>
+#ifdef CONFIG_TAG_MPOLL_TRACE
 #include <zephyr/logging/log.h>
+#endif
 #include <string.h>
 #include <errno.h>
 #include <stdio.h>
@@ -97,18 +99,12 @@ static void ble_tx_fn(void *p1, void *p2, void *p3)
 static volatile irq_evt_t last_evt;
 static K_SEM_DEFINE(irq_sem, 0, 1);
 
-/* ---- Multi-poll capture window ---------------------------------------------
- * While mp_window is set, cb_rxok()/cb_rxto()/cb_rxerr() (they run in the GPIO
- * ISR via dwt_isr()) capture up to mp_max response frames and re-arm the
- * receiver themselves, because the anchors answer 545 uus apart and a thread
- * hand-off per frame (semaphore, scheduler, SPI from thread context) cannot
- * re-arm inside the 60 us gap between one response and the next preamble.
- *
- * Ownership: the thread sets everything up with the IRQ masked or before the
- * poll is sent, the ISR is the only writer of mp_cap[]/mp_ncap while the window
- * is open, and the thread reads them only after it has masked the IRQ and
- * ended the window with dwt_forcetrxoff(). Outside a window every callback
- * behaves exactly as before (wait_event() path untouched). */
+/* ---- Multi-poll capture buffer ----------------------------------------------
+ * uwb_mpoll_exchange() captures each RESP7 by POLLING SYS_STATUS from the
+ * runner thread (the cal_run.c pattern). An earlier version captured them in
+ * the GPIO ISR callbacks; SPI from the ISR times out (RTT, 2026-12-18), so
+ * that path was removed. The ISR callbacks below are the plain wait_event()
+ * ones again. */
 #define MP_CAP_LEN     24u   /* longest frame captured, excl. FCS (RESP7 is 20) */
 
 struct mp_capture {
@@ -119,11 +115,6 @@ struct mp_capture {
 };
 
 static struct mp_capture   mp_cap[MPOLL_MAX];
-static volatile uint8_t    mp_ncap;
-static volatile uint8_t    mp_max;
-static volatile bool       mp_window;
-static volatile bool       mp_tx_done;
-static volatile uint16_t   mp_my_addr;   /* RESP7 dest accepted in the ISR */
 static volatile uint32_t   last_rx_status;
 
 uint32_t uwb_last_rx_status(void)
@@ -135,7 +126,6 @@ static void cb_txdone(const dwt_cb_data_t *d)
 {
     ARG_UNUSED(d);
     last_evt = EVT_TXFRS;
-    mp_tx_done = true;
     k_sem_give(&irq_sem);
 }
 
@@ -143,57 +133,6 @@ static void cb_rxok(const dwt_cb_data_t *d)
 {
     last_rx_status = d->status;
     last_evt = EVT_RXFCG;
-
-    if (mp_window) {
-        uint8_t  k    = mp_ncap;
-        uint16_t flen = d->datalength;   /* includes the 2-byte FCS */
-        bool     good = (k < mp_max) &&
-                        flen >= (uint16_t)(TWR_RESP_LEN + FCS_LEN) &&
-                        flen <= (uint16_t)(MP_CAP_LEN + FCS_LEN);
-        /* RX timestamp and clock offset BEFORE the re-arm, the data after.
-         * The clock offset comes from the carrier integrator, which restarts
-         * with the next receive: read after dwt_rxenable() it was garbage, and
-         * SS-TWR multiplies it by the turnaround (>= 1000 uus), so every range
-         * came out tens of metres off (bench, 2026-12-18: all RAW ranges 0 or
-         * saturated). These reads cost tens of microseconds, which is why the
-         * gap between responses must stay well above that (`mp gap`, 300 us
-         * measured good). Whether the frame is really a RESP7 for us is only
-         * known after the data read, so the receiver is always re-armed here
-         * and switched off below once the last wanted frame has been
-         * captured. */
-        if (good) {
-            struct mp_capture *c = &mp_cap[k];
-            uint8_t  len   = (uint8_t)(flen - FCS_LEN);
-            uint32_t ts    = dwt_readrxtimestamplo32();
-            int32_t  coff  = (int32_t)dwt_readclockoffset();
-
-            /* The data too, before the re-arm: read after dwt_rxenable() the
-             * upper bytes of resp_tx came back corrupted (mp ts, 2026-12-18:
-             * low 16 bits right, the rest garbage). RTT diagnostic: the
-             * buffer is pre-filled with 0xA5, so bytes the SPI read never
-             * wrote show up as A5 in the trace instead of as stale data. */
-            memset(c->data, 0xA5, sizeof(c->data));
-            dwt_readrxdata(c->data, len, 0);
-            (void)dwt_rxenable(DWT_START_RX_IMMEDIATE);
-            /* Byte compares only: type 0xF4 at [9], dest (LE) at [5..6]. A
-             * foreign frame must not use up a capture slot. */
-            if (c->data[9] == TWR_FRAME_TYPE_RESP &&
-                c->data[5] == (uint8_t)(mp_my_addr & 0xFFu) &&
-                c->data[6] == (uint8_t)(mp_my_addr >> 8)) {
-                c->rx_ts_lo32 = ts;
-                c->clk_off    = coff;
-                c->len        = len;
-                mp_ncap = (uint8_t)(k + 1u);
-                if ((uint8_t)(k + 1u) >= mp_max) {
-                    dwt_forcetrxoff();
-                }
-            }
-        } else if (k < mp_max) {
-            (void)dwt_rxenable(DWT_START_RX_IMMEDIATE);   /* wrong length: keep listening */
-        }
-        k_sem_give(&irq_sem);
-        return;
-    }
     k_sem_give(&irq_sem);
 }
 
@@ -201,10 +140,6 @@ static void cb_rxto(const dwt_cb_data_t *d)
 {
     ARG_UNUSED(d);
     last_evt = EVT_RXTO;
-    if (mp_window && mp_ncap < mp_max) {
-        (void)dwt_rxenable(DWT_START_RX_IMMEDIATE);
-        return;
-    }
     k_sem_give(&irq_sem);
 }
 
@@ -212,10 +147,6 @@ static void cb_rxerr(const dwt_cb_data_t *d)
 {
     ARG_UNUSED(d);
     last_evt = EVT_RXERR;
-    if (mp_window && mp_ncap < mp_max) {
-        (void)dwt_rxenable(DWT_START_RX_IMMEDIATE);
-        return;
-    }
     k_sem_give(&irq_sem);
 }
 
@@ -294,6 +225,7 @@ static struct k_thread ss_twr_tid;
 #define MPOLL_CLEAR_MASK  (DWT_INT_TXFRS_BIT_MASK | SYS_STATUS_ALL_RX_GOOD | \
                            SYS_STATUS_ALL_RX_TO | SYS_STATUS_ALL_RX_ERR)
 
+#ifdef CONFIG_TAG_MPOLL_TRACE
 LOG_MODULE_REGISTER(mpoll, LOG_LEVEL_INF);
 
 extern volatile uint32_t deca_spi_read_errs;   /* platform/deca_spi.c */
@@ -309,6 +241,7 @@ void uwb_mpoll_trace_get(struct uwb_mpoll_trace *out)
     *out = mp_trace;
     k_spin_unlock(&mp_trace_lock, key);
 }
+#endif
 
 /* RX level of the frame just received (dB x10), read with two register reads
  * instead of dwt_readdiagnostics(): that call pulls the whole CIA block (two
@@ -464,9 +397,9 @@ int uwb_mpoll_exchange(uint16_t my_addr, const uint16_t *addr, uint8_t n,
      * complete" on every exchange): the timeout blocked the ISR through the
      * next responses and left stale bytes in the ones it did read. */
     port_DisableEXT_IRQ();
-    mp_ncap    = 0;
-    mp_tx_done = false;
 
+    bool    tx_done = false;
+    uint8_t ncap    = 0;
     int ret;
 
     if (dwt_starttx(DWT_START_TX_IMMEDIATE | DWT_RESPONSE_EXPECTED) != DWT_SUCCESS) {
@@ -481,7 +414,7 @@ int uwb_mpoll_exchange(uint16_t my_addr, const uint16_t *addr, uint8_t n,
         uint32_t st = dwt_readsysstatuslo();
 
         if (st & DWT_INT_TXFRS_BIT_MASK) {
-            mp_tx_done = true;
+            tx_done = true;
             dwt_writesysstatuslo(DWT_INT_TXFRS_BIT_MASK);
         }
         if (st & DWT_INT_RXFCG_BIT_MASK) {
@@ -505,6 +438,9 @@ int uwb_mpoll_exchange(uint16_t my_addr, const uint16_t *addr, uint8_t n,
                 TRACE_T(MPT_MP_RD_TS);          /* includes dwt_getframelength() */
                 c->clk_off    = (int32_t)dwt_readclockoffset();
                 TRACE_T(MPT_MP_RD_DIAG);        /* this path's "diagnostic" is the clock offset */
+                /* Poison first: a SPI read that fails must not leave the
+                 * previous frame's bytes to parse as this one (0xA5 is no
+                 * frame type, so the 0xF4 check below rejects it). */
                 memset(c->data, 0xA5, sizeof(c->data));
                 dwt_readrxdata(c->data, len, 0);
                 TRACE_T(MPT_MP_RD_DATA);
@@ -525,22 +461,23 @@ int uwb_mpoll_exchange(uint16_t my_addr, const uint16_t *addr, uint8_t n,
             (void)dwt_rxenable(DWT_START_RX_IMMEDIATE);
         }
     }
-    mp_ncap = k;
+    ncap = k;
     dwt_forcetrxoff();
     if (dwt_readsysstatuslo() & DWT_INT_TXFRS_BIT_MASK) {
-        mp_tx_done = true;
+        tx_done = true;
     }
     dwt_writesysstatuslo(MPOLL_CLEAR_MASK);
 
-    if (!mp_tx_done) {
+    if (!tx_done) {
         ret = -EIO;
         goto restore;
     }
 
     uint32_t poll_tx_ts = dwt_readtxtimestamplo32();
-    uint8_t  ncap       = mp_ncap;
     int      answered   = 0;
+#ifdef CONFIG_TAG_MPOLL_TRACE
     struct uwb_mpoll_trace tr = { .poll_tx = poll_tx_ts };
+#endif
 
     for (uint8_t c = 0; c < ncap && c < MPOLL_MAX; c++) {
         const struct mp_capture *cap = &mp_cap[c];
@@ -551,6 +488,7 @@ int uwb_mpoll_exchange(uint16_t my_addr, const uint16_t *addr, uint8_t n,
                            &resp_tx_lo32, &quality) != 0 || dest != my_addr) {
             continue;
         }
+#ifdef CONFIG_TAG_MPOLL_TRACE
         if (tr.n < MPOLL_MAX) {
             tr.e[tr.n].src     = src;
             tr.e[tr.n].rx      = cap->rx_ts_lo32;
@@ -559,6 +497,7 @@ int uwb_mpoll_exchange(uint16_t my_addr, const uint16_t *addr, uint8_t n,
             tr.e[tr.n].clk_off = cap->clk_off;
             tr.n++;
         }
+#endif
         for (uint8_t i = 0; i < n; i++) {
             if (addr[i] == src && !out[i].ok) {
                 out[i].range_m = mpoll_range_m(poll_tx_ts, cap->rx_ts_lo32,
@@ -571,7 +510,7 @@ int uwb_mpoll_exchange(uint16_t my_addr, const uint16_t *addr, uint8_t n,
         }
     }
     ret = answered;
-#ifdef CONFIG_LOG
+#ifdef CONFIG_TAG_MPOLL_TRACE
     /* RTT diagnostic (rtt.conf build only): one line per exchange, then one
      * per captured frame with its raw bytes and the range it gave. */
     LOG_INF("MP n=%u gap=%u ncap=%u ans=%d tx=%08x spierr=%u", n, gap_us, ncap,
@@ -587,13 +526,13 @@ int uwb_mpoll_exchange(uint16_t my_addr, const uint16_t *addr, uint8_t n,
         LOG_INF(" i%u a=%04x ok=%d mm=%d", i, addr[i], out[i].ok,
                 out[i].ok ? (int)(out[i].range_m * 1000.0f) : -1);
     }
-#endif
     {
         k_spinlock_key_t key = k_spin_lock(&mp_trace_lock);
 
         mp_trace = tr;
         k_spin_unlock(&mp_trace_lock, key);
     }
+#endif
 
 restore:
     /* uwb_radio_owner PHY-state contract: leave the timing registers as the
