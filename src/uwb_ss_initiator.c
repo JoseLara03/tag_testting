@@ -24,6 +24,7 @@
 #include "uwb_frame_802_15_4z.h"
 #include "batt.h"
 #include "blink_frame.h"
+#include "deca_spi.h"
 
 #include <zephyr/kernel.h>
 #include <zephyr/logging/log.h>
@@ -309,10 +310,41 @@ void uwb_mpoll_trace_get(struct uwb_mpoll_trace *out)
     k_spin_unlock(&mp_trace_lock, key);
 }
 
+/* RX level of the frame just received (dB x10), read with two register reads
+ * instead of dwt_readdiagnostics(): that call pulls the whole CIA block (two
+ * 108-byte bursts with DW_CIA_DIAG_LOG_ALL, ~216 B of SPI, the dominant cost
+ * between "RX received" and "RX re-armed" on the ABCN path) to use two fields
+ * of it. SPI transactions here, each a 2-byte header plus the data:
+ *   IP_DIAG_1  (0xC002C) 4 B  -> ipatovPower     = bits [16:0]
+ *   IP_DIAG_12 (0xC0058) 2 B  -> ipatovAccumCount = bits [11:0]
+ * The level is the same number as the full read (mpoll_level_from_cia(),
+ * tests/mpoll_core). Same preconditions as dwt_readdiagnostics(): call it
+ * right after the frame, before any further RX is armed, with CIADONE seen
+ * (the caller checks) and the DW3000 IRQ masked (wait_event() returned). Not
+ * for ISR context. Returns 0, or -EIO on a failed SPI read / -EINVAL when the
+ * CIA gave zero power or count. */
+int uwb_read_level_min(int16_t *level_dbm10)
+{
+    uint8_t h1[2], h12[2], b1[4], b12[2];
+
+    if (level_dbm10 == NULL || mpoll_dw_read_header(MPOLL_REG_IP_DIAG_1, h1) < 0 ||
+        mpoll_dw_read_header(MPOLL_REG_IP_DIAG_12, h12) < 0) {
+        return -EINVAL;
+    }
+    if (readfromspi(2, h1, sizeof(b1), b1) != 0 ||
+        readfromspi(2, h12, sizeof(b12), b12) != 0) {
+        return -EIO;
+    }
+    uint32_t p1  = (uint32_t)b1[0] | ((uint32_t)b1[1] << 8) |
+                   ((uint32_t)b1[2] << 16) | ((uint32_t)b1[3] << 24);
+    uint32_t p12 = (uint32_t)b12[0] | ((uint32_t)b12[1] << 8);
+
+    return mpoll_level_from_cia(p1, p12, level_dbm10);
+}
+
 #ifdef CONFIG_TAG_MPOLL_TRACE
 /* ---- Step-timing trace (T1 of the TWR hardening plan) ---- */
 #include <nrf.h>
-#include "deca_spi.h"
 
 static struct mpoll_trace tr_state;
 static struct k_spinlock  tr_lock;
@@ -460,7 +492,14 @@ int uwb_mpoll_exchange(uint16_t my_addr, const uint16_t *addr, uint8_t n,
             struct mp_capture *c = &mp_cap[k];
             uint8_t len = good ? (uint8_t)(flen - FCS_LEN) : 0u;
 
-            /* Timestamp, clock offset and data before the re-arm. */
+            /* Timestamp, clock offset and data before the re-arm. SPI
+             * transactions between "frame detected" and "re-armed", in order
+             * (measure with `mp tr` on an rtt.conf build, T1): SYS_STATUS
+             * read (loop head), frame length, RX timestamp, clock offset (the
+             * carrier integrator restarts with the next RX), frame data,
+             * SYS_STATUS clear, RX enable. No CIA diagnostics are read on
+             * this path at all; none can be dropped without corrupting the
+             * range (clock offset and data MUST precede the re-arm). */
             if (good) {
                 c->rx_ts_lo32 = dwt_readrxtimestamplo32();
                 TRACE_T(MPT_MP_RD_TS);          /* includes dwt_getframelength() */

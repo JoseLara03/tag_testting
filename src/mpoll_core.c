@@ -1,5 +1,6 @@
 #include "mpoll_core.h"
 
+#include <errno.h>
 #include <math.h>
 #include <string.h>
 
@@ -69,6 +70,30 @@ bool mpoll_level_x10(uint32_t power, uint16_t accum, int16_t *out)
 	}
 	*out = (int16_t)v;
 	return true;
+}
+
+int mpoll_dw_read_header(uint32_t reg, uint8_t hdr[2])
+{
+	uint32_t file = (reg >> 16) & 0xFFFFu;
+	uint32_t off  = reg & 0x7Fu;
+
+	if (hdr == NULL || file > 0x1Fu) {
+		return -EINVAL;
+	}
+	uint16_t addr = (uint16_t)((file << 9) | (off << 2));
+
+	hdr[0] = (uint8_t)((addr >> 8) | 0x40u);   /* EAMRW, read */
+	hdr[1] = (uint8_t)(addr & 0xFFu);
+	return 2;
+}
+
+int mpoll_level_from_cia(uint32_t ip_diag_1, uint32_t ip_diag_12, int16_t *level_dbm10)
+{
+	if (level_dbm10 == NULL) {
+		return -EINVAL;
+	}
+	return mpoll_level_x10(ip_diag_1 & 0x1FFFFu, (uint16_t)(ip_diag_12 & 0xFFFu),
+			       level_dbm10) ? 0 : -EINVAL;
 }
 
 void mpoll_stats_reset(struct mpoll_stats *s)

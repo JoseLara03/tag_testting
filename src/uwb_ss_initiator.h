@@ -36,6 +36,9 @@ irq_evt_t wait_event(k_timeout_t timeout);
  * that returned EVT_RXFCG, until the next RX. */
 uint32_t uwb_last_rx_status(void);
 
+/* Reduced RX-level read (two register reads, see uwb_ss_initiator.c). */
+int uwb_read_level_min(int16_t *level_dbm10);
+
 /* One multi-poll exchange: a single MPOL (0xE3) addressed to the `n` anchors in
  * `addr[]` (1..MPOLL_MAX, in poll order), each asked to answer at the delay
  * mpoll_delays() gives its index with `gap_us` between responses. Captures up

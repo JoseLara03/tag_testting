@@ -27,6 +27,20 @@ float mpoll_range_m(uint32_t poll_tx_lo32, uint32_t resp_rx_lo32,
 uint16_t mpoll_range_to_mm(float r_m);
 /* Port of ANCLA apos_probe_level_x10(); false if power or accum is 0. */
 bool mpoll_level_x10(uint32_t power, uint16_t accum, int16_t *out);
+/* Level (dB x10) straight from the two raw CIA registers the reduced read
+ * fetches: IP_DIAG_1 (0xC002C; channel area = bits [16:0]) and IP_DIAG_12
+ * (0xC0058; accumulated symbols = bits [11:0]). The masks are the ones
+ * dwt_readdiagnostics() applies, so the result equals the full-diagnostics path
+ * bit for bit (tests/mpoll_core). 0 on success, -EINVAL on a NULL out or a zero
+ * power/count (same cases mpoll_level_x10() refuses). */
+/* The two registers the reduced read fetches (IP_DIAG_1 / IP_DIAG_12). */
+#define MPOLL_REG_IP_DIAG_1   0xC002Cu
+#define MPOLL_REG_IP_DIAG_12  0xC0058u
+/* 2-byte DW3000 SPI header for a READ of register id `reg` (file = reg >> 16,
+ * offset = reg & 0x7F), the encoding dwt_xfer3xxx() produces. Returns the
+ * header length (2) or -EINVAL for a register file above 0x1F. */
+int  mpoll_dw_read_header(uint32_t reg, uint8_t hdr[2]);
+int  mpoll_level_from_cia(uint32_t ip_diag_1, uint32_t ip_diag_12, int16_t *level_dbm10);
 
 struct mpoll_stats {
 	uint32_t ok[MPOLL_MAX], miss[MPOLL_MAX];

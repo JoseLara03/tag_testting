@@ -196,7 +196,6 @@ static struct anchor_tab atab;
  * RUNNER_STACK bytes. */
 static uint8_t      sync_rx_buf[TWR_ABCN_MAX_LEN > UWB_FRAME_MAX_LEN
                                 ? TWR_ABCN_MAX_LEN : UWB_FRAME_MAX_LEN];
-static dwt_rxdiag_t disc_diag;
 
 /* Current superframe-sync source (gateway beacon or an anchor's ABCN) and its
  * RX level; `ab` command and the narrow-window extension read it. Runner
@@ -348,21 +347,35 @@ uint64_t uwb_radio_last_rx_ts40(void)
 static bool trace_rearm_pending;
 #endif
 
+/* The receiver was armed by the discovery loop right after it read the level
+ * of an ABCN, before the (slow) parse/table/log work, so the next
+ * uwb_radio_rx_beacon() must not arm it again: a second dwt_rxenable() on a
+ * receiver that may already be inside the next frame would restart it. Set and
+ * cleared on the runner thread only; the discovery loop clears it on exit. */
+static bool rx_prearmed;
+
 int uwb_radio_rx_beacon(uint8_t *buf, size_t buf_len, uint32_t timeout_ms)
 {
     /* Beacon window: no hardware RX/preamble timeout; the kernel timeout in
      * wait_event() is the only gate.  ss_twr_fn leaves RESP_RX_TIMEOUT_UUS
      * (2 ms) armed, which would fire before any beacon arrives. */
-    dwt_setrxtimeout(0);
-    dwt_setpreambledetecttimeout(0);
-    dwt_setinterrupt(INT_RX_PHASE, 0, DWT_ENABLE_INT_ONLY);
-    dwt_rxenable(DWT_START_RX_IMMEDIATE);
+    if (rx_prearmed) {
+        /* Already listening, timeouts and mask as set below on the previous
+         * call (nothing touched them since). A frame that arrived meanwhile is
+         * latched in SYS_STATUS and wait_event() picks it up. */
+        rx_prearmed = false;
+    } else {
+        dwt_setrxtimeout(0);
+        dwt_setpreambledetecttimeout(0);
+        dwt_setinterrupt(INT_RX_PHASE, 0, DWT_ENABLE_INT_ONLY);
+        dwt_rxenable(DWT_START_RX_IMMEDIATE);
 #ifdef CONFIG_TAG_MPOLL_TRACE
-    if (trace_rearm_pending) {
-        trace_rearm_pending = false;
-        TRACE_T(MPT_AB_REARM);
-    }
+        if (trace_rearm_pending) {
+            trace_rearm_pending = false;
+            TRACE_T(MPT_AB_REARM);
+        }
 #endif
+    }
 
     irq_evt_t evt = wait_event(K_MSEC(timeout_ms));
 
@@ -457,8 +470,8 @@ static int16_t last_frame_level(void)
     if (!(uwb_last_rx_status() & DWT_INT_CIADONE_BIT_MASK)) {
         return ANCHOR_TAB_LEVEL_UNKNOWN;
     }
-    dwt_readdiagnostics(&disc_diag);
-    if (mpoll_level_x10(disc_diag.ipatovPower, disc_diag.ipatovAccumCount, &l)) {
+    /* Two register reads instead of the whole diagnostics block (T2). */
+    if (uwb_read_level_min(&l) == 0) {
         return l;
     }
     return ANCHOR_TAB_LEVEL_UNKNOWN;
@@ -954,6 +967,23 @@ static void runner_fn(void *p1, void *p2, void *p3)
                 /* Level first: nothing may arm another RX before this read. */
                 lvl = last_frame_level();
                 TRACE_T(MPT_AB_RD_DIAG);
+                if (want_discover) {
+                    /* Discovery keeps listening to the end of the ABCN region
+                     * (the loop goes round again whatever this frame is): arm
+                     * the receiver NOW, before the parse, table update and
+                     * RTT log below, so the next ABCN slot (~0.93 ms behind
+                     * this one) is not missed while they run. Transactions
+                     * between "frame received" and here: timestamp, frame
+                     * length, data, status clear (all in
+                     * uwb_radio_rx_beacon()) plus the two level registers.
+                     * The loop's exit forces the receiver off. */
+                    dwt_rxenable(DWT_START_RX_IMMEDIATE);
+                    rx_prearmed = true;
+#ifdef CONFIG_TAG_MPOLL_TRACE
+                    trace_rearm_pending = false;
+                    TRACE_T(MPT_AB_REARM);
+#endif
+                }
                 ab_rx_total++;
                 if (want_discover &&
                     twr_abcn_parse(sync_rx_buf, (size_t)len, &asrc, &ab,
@@ -1014,6 +1044,8 @@ static void runner_fn(void *p1, void *p2, void *p3)
             /* Discovery superframe: keep listening through the ABCN region. */
             bcn_deadline = bcn_rx_ms + T_CAP_START_MS;
         }
+
+        rx_prearmed = false;   /* never carry a pre-arm out of the listen loop */
 
         if (want_discover && sync_ok) {
             /* The receiver may still be armed (the loop ended on the deadline,
