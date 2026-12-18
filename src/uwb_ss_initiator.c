@@ -153,20 +153,23 @@ static void cb_rxok(const dwt_cb_data_t *d)
          * with the next receive: read after dwt_rxenable() it was garbage, and
          * SS-TWR multiplies it by the turnaround (>= 1000 uus), so every range
          * came out tens of metres off (bench, 2026-12-18: all RAW ranges 0 or
-         * saturated). The two short reads cost tens of microseconds, which is
-         * why the gap between responses must stay well above that (`mp gap`,
-         * 300 us measured good). The data buffer is safe until the next PHR.
-         * Whether the frame is really a RESP7 for us is only known after the
-         * data read, so the receiver is always re-armed here and switched off
-         * below once the last wanted frame has been captured. */
+         * saturated). These reads cost tens of microseconds, which is why the
+         * gap between responses must stay well above that (`mp gap`, 300 us
+         * measured good). Whether the frame is really a RESP7 for us is only
+         * known after the data read, so the receiver is always re-armed here
+         * and switched off below once the last wanted frame has been
+         * captured. */
         if (good) {
             struct mp_capture *c = &mp_cap[k];
             uint8_t  len   = (uint8_t)(flen - FCS_LEN);
             uint32_t ts    = dwt_readrxtimestamplo32();
             int32_t  coff  = (int32_t)dwt_readclockoffset();
 
-            (void)dwt_rxenable(DWT_START_RX_IMMEDIATE);
+            /* The data too, before the re-arm: read after dwt_rxenable() the
+             * upper bytes of resp_tx came back corrupted (mp ts, 2026-12-18:
+             * low 16 bits right, the rest garbage). */
             dwt_readrxdata(c->data, len, 0);
+            (void)dwt_rxenable(DWT_START_RX_IMMEDIATE);
             /* Byte compares only: type 0xF4 at [9], dest (LE) at [5..6]. A
              * foreign frame must not use up a capture slot. */
             if (c->data[9] == TWR_FRAME_TYPE_RESP &&
