@@ -262,6 +262,16 @@ static uint8_t runner_eui[UWB_FRAME_EUI_LEN];
 /* ---- Layer-1 power saving flag ---- */
 static volatile bool dw_sleep_enabled = true;
 
+static volatile bool force_fast;
+
+void uwb_net_runner_force_fast(bool on)
+{
+    force_fast = on;
+    uwb_net_runner_wake();     /* apply it now, not after a skip */
+}
+
+bool uwb_net_runner_force_fast_get(void) { return force_fast; }
+
 void uwb_radio_set_sleep_enabled(bool en) { dw_sleep_enabled = en; }
 bool uwb_radio_sleep_enabled(void)        { return dw_sleep_enabled; }
 
@@ -730,7 +740,8 @@ static void runner_fn(void *p1, void *p2, void *p3)
         }
 
         {
-            uwb_tier_t want = uwb_net_tier_filter(&ctx, motion_moving,
+            /* `pwr fast on`: filter as if moving, so the hold never expires. */
+            uwb_tier_t want = uwb_net_tier_filter(&ctx, motion_moving || force_fast,
                                                   uwb_radio_now_ms());
             if (want != ctx.tier) {
                 struct uwb_net_event tev = {

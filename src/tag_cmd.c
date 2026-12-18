@@ -387,6 +387,13 @@ static void tag_cmd_on_rx(const uint8_t *data, uint16_t len)
 			uwb_radio_set_sleep_enabled(false);
 			ble_log_adv_window();   /* now continuous; cancels the stop timer */
 			ble_log_send("PWR sleep off\n");
+		} else if (strcmp(buf, "pwr fast on") == 0 || strcmp(buf, "pwr fast off") == 0) {
+			uwb_net_runner_force_fast(strcmp(buf, "pwr fast on") == 0);
+			ble_log_send(uwb_net_runner_force_fast_get() ? "PWR fast on\n"
+								     : "PWR fast off\n");
+		} else if (strcmp(buf, "pwr fast") == 0) {
+			ble_log_send(uwb_net_runner_force_fast_get() ? "PWR fast on\n"
+								     : "PWR fast off\n");
 		} else if (strcmp(buf, "pwr adv on") == 0) {
 			ble_log_adv_force(true);
 			ble_log_send("PWR adv on\n");

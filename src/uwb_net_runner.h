@@ -38,6 +38,16 @@ void uwb_net_runner_wake(void);
 void uwb_radio_set_sleep_enabled(bool en);
 bool uwb_radio_sleep_enabled(void);
 
+/* Bench: keep the MOVING state (FAST tier) while the tag is still, so a TWR
+ * cell names it every superframe and its lease is renewed at the moving
+ * cadence. In a TWR cell the cadence comes from the tier table and the tier the
+ * tag requests, and the STATIC state (IDLE, every 25 superframes) both slows the
+ * fixes to one per 5 s and renews the lease right on its deadline (seat lost,
+ * RESCAN seat). Not persistent; `pwr fast on|off`. The POS7 MOVING flag still
+ * reports the accelerometer. Real per-state periods in TWR are plan 5. */
+void uwb_net_runner_force_fast(bool on);
+bool uwb_net_runner_force_fast_get(void);
+
 /* `pwr sched` -- beacon scheduler state. Returns false before the first
  * re-sync of either kind. Any out pointer may be NULL. Read without a lock
  * from the BT RX thread; the values are advisory. */
