@@ -27,6 +27,11 @@ void tag_alert_cancel(void);
  * repeats are still going out. */
 bool tag_alert_active(void);
 
+/* True while a HELP or CANCEL frame is still owed (HELP or CANCELLING). Feeds
+ * the FSM's alert_pending; tag_alert_active() is false during the CANCEL
+ * repeats, and using it there meant no CANCEL ever went out (bench H7). */
+bool tag_alert_pending(void);
+
 /* Current epoch, for the `help` status command. Valid regardless of whether
  * an alert is currently active -- it is the last epoch raised (or, once
  * cancelled, the epoch that was cancelled), so it never regresses. */

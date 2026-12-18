@@ -120,6 +120,7 @@ void uwb_sweep_gate_init(struct uwb_sweep_gate *g)
     }
     g->last_discover_ms = 0u;
     g->last_sweep_n     = 0u;
+    g->event_rounds     = 0u;
     g->ever_discovered  = false;
 }
 
@@ -131,6 +132,7 @@ bool uwb_sweep_gate_rediscover_due(const struct uwb_sweep_gate *g,
     }
     /* Signed difference so the ms clock may wrap freely. */
     return !g->ever_discovered
+           || g->event_rounds != 0u    /* finish the phase cycle */
            || ((int32_t)(now_ms - g->last_discover_ms)
                >= (int32_t)UWB_NET_REDISCOVER_INTERVAL_MS)
            || (g->last_sweep_n < UWB_NET_MIN_ANCHORS);
@@ -142,10 +144,13 @@ void uwb_sweep_gate_discovered(struct uwb_sweep_gate *g, uint32_t now_ms,
     if (g == NULL) {
         return;
     }
-    g->last_discover_ms = now_ms;
     g->ever_discovered  = true;
     /* THE FIX. Without this the gate latches: see struct uwb_sweep_gate. */
     g->last_sweep_n     = n_found;
+    if (++g->event_rounds >= UWB_NET_DISCOVER_ROUNDS) {
+        g->event_rounds     = 0u;
+        g->last_discover_ms = now_ms;
+    }
 }
 
 void uwb_sweep_gate_swept(struct uwb_sweep_gate *g, uint8_t n_ranged)

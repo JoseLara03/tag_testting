@@ -16,8 +16,34 @@ static void test_step_and_delays(void)
 
 	CHECK(mpoll_step_uus(60) == 545);
 	CHECK(mpoll_step_uus(40) == 525);
-	mpoll_delays(60, 4, d);
+	mpoll_delays_base(1000, 60, 4, d);
 	CHECK(d[0] == 1000 && d[1] == 1545 && d[2] == 2090 && d[3] == 2635);
+	mpoll_delays(60, 4, d);   /* the compiled default base */
+	CHECK(d[0] == MPOLL_BASE_UUS && d[3] == MPOLL_BASE_UUS + 3u * 545u);
+}
+
+/* T4 (bench 2026-12-18, polled SPI): RX -> re-arm 142 us, so a 300 us gap holds
+ * every response (556/556); index 0 needs a 1600 uus first-response delay
+ * (1000: 0/207, 1300: 127/141, 1600: 156/156 -- the anchor does not arm its
+ * delayed TX in time). Both together keep the last delay inside the anchors'
+ * 5000 uus limit; 1600 with the old 800 us gap would not. */
+static void test_t4_defaults_and_fit(void)
+{
+	uint16_t d[4];
+
+	CHECK(MPOLL_GAP_US_DEFAULT == 300u);
+	CHECK(MPOLL_BASE_UUS == 1600u);
+	CHECK(mpoll_step_uus(300) == 779);
+	mpoll_delays(MPOLL_GAP_US_DEFAULT, 4, d);
+	CHECK(d[0] == 1600 && d[3] == 1600 + 3 * 779);
+	CHECK(MPOLL_DELAY_UUS_MAX == 5000u);
+	CHECK(mpoll_delays_fit(MPOLL_BASE_UUS, MPOLL_GAP_US_DEFAULT, MPOLL_MAX));
+	CHECK(!mpoll_delays_fit(1600, 800, 4));        /* 1600 + 3 * 1266 = 5398 */
+	CHECK(mpoll_delays_fit(1600, 800, 3));         /* 1600 + 2 * 1266 = 4132 */
+	CHECK(mpoll_delays_fit(1000, 800, 4));         /* 4798, the old default pair */
+	CHECK(mpoll_delays_fit(MPOLL_BASE_UUS_MAX, 40, 1));
+	CHECK(!mpoll_delays_fit(3000, 2000, 2));       /* 3000 + 2436 */
+	CHECK(mpoll_delays_fit(1600, 300, 0));         /* nothing to send fits */
 }
 
 static void test_range_basic(void)
@@ -141,7 +167,7 @@ static void test_base_and_rx_delay(void)
 
 	mpoll_delays_base(1300, 60, 4, d);
 	CHECK(d[0] == 1300 && d[1] == 1845 && d[2] == 2390 && d[3] == 2935);
-	mpoll_delays_base(MPOLL_BASE_UUS, 60, 4, d);
+	mpoll_delays_base(1000, 60, 4, d);
 	CHECK(d[0] == 1000 && d[3] == 2635);
 	/* default build: n=4, 31 B + FCS -> tail 352; 1000-262-352-250 */
 	CHECK(mpoll_rx_delay_uus(1000, 262, 352, 250) == 136);
@@ -178,6 +204,7 @@ static void test_e0_stats(void)
 int main(void)
 {
 	test_base_and_rx_delay();
+	test_t4_defaults_and_fit();
 	test_e0_stats();
 	test_step_and_delays();
 	test_range_basic();

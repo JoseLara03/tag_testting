@@ -588,6 +588,17 @@ static void test_send_alert(void)
  * anchors were power-cycled, three anchors answered every DISCOVERY with
  * verdict "sent" and the tag still never emitted a single WAVE poll again
  * until it was itself rebooted. */
+/* One discovery event is UWB_NET_DISCOVER_ROUNDS consecutive rounds (a full
+ * ABCN phase cycle); every round but the last leaves the gate due. */
+static void discover_event(struct uwb_sweep_gate *g, uint32_t now, uint8_t n)
+{
+    for (uint8_t i = 0; i < UWB_NET_DISCOVER_ROUNDS; i++) {
+        CHECK(uwb_sweep_gate_rediscover_due(g, now));
+        uwb_sweep_gate_discovered(g, now, n);
+        now += 200u;
+    }
+}
+
 static void test_sweep_gate_recovers_after_short_sweep(void)
 {
     struct uwb_sweep_gate g;
@@ -598,8 +609,10 @@ static void test_sweep_gate_recovers_after_short_sweep(void)
     /* Nothing discovered yet: the first participation must discover. */
     CHECK(uwb_sweep_gate_rediscover_due(&g, now));
 
-    /* Discovery finds enough anchors, so the next participation sweeps. */
-    uwb_sweep_gate_discovered(&g, now, UWB_NET_MIN_ANCHORS);
+    /* Discovery finds enough anchors, so the participation after the event
+     * sweeps. */
+    discover_event(&g, now, UWB_NET_MIN_ANCHORS);
+    now += UWB_NET_DISCOVER_ROUNDS * 200u;
     CHECK(!uwb_sweep_gate_rediscover_due(&g, now));
 
     /* The anchors are power-cycled and the sweep ranges nobody. */
@@ -607,19 +620,53 @@ static void test_sweep_gate_recovers_after_short_sweep(void)
     CHECK(uwb_sweep_gate_rediscover_due(&g, now));
 
     /* The anchors are back and discovery sees all of them again. The very next
-     * participation must sweep. This is the assertion the latch failed: the
-     * rediscover branch refreshed neither the count it was gated on nor any
-     * path back to it. */
+     * participation after the event must sweep. This is the assertion the
+     * latch failed: the rediscover branch refreshed neither the count it was
+     * gated on nor any path back to it. */
     now += 200u;
-    uwb_sweep_gate_discovered(&g, now, UWB_NET_MIN_ANCHORS);
+    discover_event(&g, now, UWB_NET_MIN_ANCHORS);
+    now += UWB_NET_DISCOVER_ROUNDS * 200u;
     CHECK(!uwb_sweep_gate_rediscover_due(&g, now));
 
     /* ...and a round that still finds too few must keep re-discovering, so the
      * fix is not simply "always sweep after a discovery". */
     uwb_sweep_gate_swept(&g, 0u);
     now += 200u;
-    uwb_sweep_gate_discovered(&g, now, UWB_NET_MIN_ANCHORS - 1u);
+    discover_event(&g, now, UWB_NET_MIN_ANCHORS - 1u);
+    now += UWB_NET_DISCOVER_ROUNDS * 200u;
     CHECK(uwb_sweep_gate_rediscover_due(&g, now));
+}
+
+/* Bench 2026-12-18 (H5): a single-superframe rediscovery every 60 s lands on
+ * the same ABCN phase round after round (60 s is ~300 superframes, a multiple
+ * of ABCN_PHASES), so an anchor assigned another phase went unheard for six
+ * consecutive rounds and would be evicted after eight. A discovery event must
+ * span a full phase cycle so every phased anchor gets one turn per event. */
+static void test_sweep_gate_event_spans_phase_cycle(void)
+{
+    struct uwb_sweep_gate g;
+    uint32_t now = 5000u;
+
+    CHECK(UWB_NET_DISCOVER_ROUNDS == 4u);
+    uwb_sweep_gate_init(&g);
+    for (uint8_t i = 0; i + 1u < UWB_NET_DISCOVER_ROUNDS; i++) {
+        uwb_sweep_gate_discovered(&g, now, UWB_NET_MIN_ANCHORS);
+        CHECK(uwb_sweep_gate_rediscover_due(&g, now));   /* event not over */
+        now += 200u;
+    }
+    uwb_sweep_gate_discovered(&g, now, UWB_NET_MIN_ANCHORS);
+    CHECK(!uwb_sweep_gate_rediscover_due(&g, now));
+    /* The interval runs from the END of the event. */
+    CHECK(!uwb_sweep_gate_rediscover_due(&g, now + UWB_NET_REDISCOVER_INTERVAL_MS - 1u));
+    CHECK(uwb_sweep_gate_rediscover_due(&g, now + UWB_NET_REDISCOVER_INTERVAL_MS));
+    /* A periodic event is also four rounds, even with the interval long past. */
+    now += 10u * UWB_NET_REDISCOVER_INTERVAL_MS;
+    uwb_sweep_gate_discovered(&g, now, UWB_NET_MIN_ANCHORS);
+    CHECK(uwb_sweep_gate_rediscover_due(&g, now + 200u));
+    uwb_sweep_gate_discovered(&g, now + 200u, UWB_NET_MIN_ANCHORS);
+    uwb_sweep_gate_discovered(&g, now + 400u, UWB_NET_MIN_ANCHORS);
+    uwb_sweep_gate_discovered(&g, now + 600u, UWB_NET_MIN_ANCHORS);
+    CHECK(!uwb_sweep_gate_rediscover_due(&g, now + 800u));
 }
 
 /* The periodic refresh, and that its arithmetic survives the ms-clock wrap. */
@@ -628,14 +675,18 @@ static void test_sweep_gate_interval(void)
     struct uwb_sweep_gate g;
 
     uwb_sweep_gate_init(&g);
-    uwb_sweep_gate_discovered(&g, 0u, UWB_NET_MIN_ANCHORS);
+    for (uint8_t i = 0; i < UWB_NET_DISCOVER_ROUNDS; i++) {
+        uwb_sweep_gate_discovered(&g, 0u, UWB_NET_MIN_ANCHORS);
+    }
     uwb_sweep_gate_swept(&g, UWB_NET_MIN_ANCHORS);
     CHECK(!uwb_sweep_gate_rediscover_due(&g, UWB_NET_REDISCOVER_INTERVAL_MS - 1u));
     CHECK(uwb_sweep_gate_rediscover_due(&g, UWB_NET_REDISCOVER_INTERVAL_MS));
 
     /* Signed difference: 0xFFFFFF00 + 512 wraps to 0x100. */
     uwb_sweep_gate_init(&g);
-    uwb_sweep_gate_discovered(&g, 0xFFFFFF00u, UWB_NET_MIN_ANCHORS);
+    for (uint8_t i = 0; i < UWB_NET_DISCOVER_ROUNDS; i++) {
+        uwb_sweep_gate_discovered(&g, 0xFFFFFF00u, UWB_NET_MIN_ANCHORS);
+    }
     uwb_sweep_gate_swept(&g, UWB_NET_MIN_ANCHORS);
     CHECK(!uwb_sweep_gate_rediscover_due(&g, 0x00000100u));
     CHECK(uwb_sweep_gate_rediscover_due(&g,
@@ -1302,6 +1353,7 @@ int main(void)
     test_blink_mode();
     test_sweep_gate_recovers_after_short_sweep();
     test_sweep_gate_interval();
+    test_sweep_gate_event_spans_phase_cycle();
     test_absent_from_map_sleeps_and_keeps_seat();
     test_absence_beyond_the_gap_rejoins();
     test_scheduled_at_cadence_never_times_out();

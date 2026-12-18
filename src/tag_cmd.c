@@ -1,3 +1,4 @@
+#include <errno.h>
 #include <string.h>
 #include <stdio.h>
 #include "tag_cmd.h"
@@ -229,8 +230,14 @@ static bool cmd_mp(const char *buf)
 		const char *p = buf + 7;
 		uint32_t v;
 
-		if (!parse_u32(&p, &v) || *p != '\0' || v > 0xFFFFu ||
-		    uwb_mpoll_gap_set((uint16_t)v) != 0) {
+		int r = (!parse_u32(&p, &v) || *p != '\0' || v > 0xFFFFu) ? -EINVAL :
+			uwb_mpoll_gap_set((uint16_t)v);
+
+		if (r == -E2BIG) {
+			ble_log_send("MP >5000 uus\n");   /* base + 3 steps past the anchors' max */
+			return true;
+		}
+		if (r != 0) {
 			snprintf(msg, sizeof(msg), "MP gap %u-%u\n",
 				 (unsigned)MPOLL_GAP_US_MIN, (unsigned)MPOLL_GAP_US_MAX);
 			ble_log_send(msg);
@@ -255,8 +262,14 @@ static bool cmd_mp(const char *buf)
 			return false;
 		}
 		p++;
-		if (!parse_u32(&p, &v) || *p != '\0' || v > 0xFFFFu ||
-		    (is_base ? uwb_mpoll_base_set((uint16_t)v) : uwb_mpoll_rxm_set((uint16_t)v)) != 0) {
+		int r = (!parse_u32(&p, &v) || *p != '\0' || v > 0xFFFFu) ? -EINVAL :
+			(is_base ? uwb_mpoll_base_set((uint16_t)v) : uwb_mpoll_rxm_set((uint16_t)v));
+
+		if (r == -E2BIG) {
+			ble_log_send("MP >5000 uus\n");
+			return true;
+		}
+		if (r != 0) {
 			if (is_base) {
 				snprintf(msg, sizeof(msg), "MP base %u-%u\n",
 					 (unsigned)MPOLL_BASE_UUS_MIN, (unsigned)MPOLL_BASE_UUS_MAX);

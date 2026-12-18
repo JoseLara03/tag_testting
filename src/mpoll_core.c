@@ -33,6 +33,16 @@ bool mpoll_base_ok(uint32_t base_uus)
 	return base_uus >= MPOLL_BASE_UUS_MIN && base_uus <= MPOLL_BASE_UUS_MAX;
 }
 
+bool mpoll_delays_fit(uint32_t base_uus, uint32_t gap_us, uint8_t n)
+{
+	if (n == 0u) {
+		return true;
+	}
+	uint32_t last = base_uus + (uint32_t)(n - 1u) * mpoll_step_uus((uint16_t)gap_us);
+
+	return last <= MPOLL_DELAY_UUS_MAX;
+}
+
 bool mpoll_rxm_ok(uint32_t margin_uus)
 {
 	return margin_uus <= MPOLL_RXM_UUS_MAX;

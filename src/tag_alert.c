@@ -95,6 +95,16 @@ bool tag_alert_active(void)
     return active;
 }
 
+bool tag_alert_pending(void)
+{
+    bool p;
+
+    k_mutex_lock(&alert_mtx, K_FOREVER);
+    p = tag_alert_core_pending(&core);
+    k_mutex_unlock(&alert_mtx);
+    return p;
+}
+
 bool tag_alert_resumed(void)
 {
     bool r;

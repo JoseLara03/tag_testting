@@ -76,6 +76,8 @@ LOG_MODULE_REGISTER(runner, LOG_LEVEL_INF);
 #define T_ABCN_MS \
     ((uint32_t)(((uint64_t)ABCN_REGION_END_UUS * 1025641ULL + 999999999ULL) / 1000000000ULL))
 BUILD_ASSERT(T_ABCN_MS == 18u, "T_ABCN_MS drifted from ANCLA abcn_sched.h");
+BUILD_ASSERT(UWB_NET_DISCOVER_ROUNDS == ANCHOR_TAB_ABCN_PHASES,
+             "a discovery event must span one ABCN phase cycle");
 /* Longest ABCN (41 + 16 B) airtime, rounded up to whole ms. */
 #define ABCN_AIR_MS         1u
 
@@ -1120,7 +1122,7 @@ static void runner_fn(void *p1, void *p2, void *p3)
          * BEACON or BEACON_MISS alike, before handing the event to the FSM.
          * uwb_net_handle()'s emission rule decides whether this superframe's
          * state actually earns UWB_ACT_SEND_ALERT. */
-        ev.alert_pending = tag_alert_active();
+        ev.alert_pending = tag_alert_pending();   /* HELP or CANCELLING: not _active() */
 
         /* TDoA transmit mode, refreshed every superframe from the persisted
          * setting so `blink on|off` takes effect on the next cadence slot

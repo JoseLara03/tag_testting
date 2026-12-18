@@ -180,6 +180,15 @@ uint16_t uwb_net_tier_listen_skip(uwb_tier_t tier);
  * the tag moves least and matters most. */
 #define UWB_NET_REDISCOVER_INTERVAL_MS  60000u
 
+/* Rounds (consecutive discovery superframes) in one discovery event: a full
+ * ABCN phase cycle, ANCHOR_TAB_ABCN_PHASES (BUILD_ASSERT in the runner). An
+ * anchor assigned a phase sends its ABCN in one superframe of four; a
+ * one-superframe rediscovery every 60 s (~300 superframes, a multiple of four)
+ * keeps landing on the same phase and never hears it (bench 2026-12-18, H5:
+ * six silent rounds in a row, eviction at eight). Four rounds give every
+ * phased anchor one turn per event. */
+#define UWB_NET_DISCOVER_ROUNDS  4u
+
 /* Whether a participation must re-run discovery instead of sweeping, plus the
  * state that decision reads.
  *
@@ -197,8 +206,9 @@ uint16_t uwb_net_tier_listen_skip(uwb_tier_t tier);
  * compares n_anchors against: a private copy of "3" here is what let the gate
  * and the FSM disagree about whether the tag was making progress. */
 struct uwb_sweep_gate {
-    uint32_t last_discover_ms;
+    uint32_t last_discover_ms;  /* end of the last complete discovery event */
     uint8_t  last_sweep_n;
+    uint8_t  event_rounds;      /* rounds done in the event in progress, 0 = none */
     bool     ever_discovered;
 };
 
@@ -210,8 +220,9 @@ bool uwb_sweep_gate_rediscover_due(const struct uwb_sweep_gate *g,
                                    uint32_t now_ms);
 
 /* Record a discovery round that found n_found anchors. Refreshing the count
- * here is what keeps the gate from latching: a round that finds enough anchors
- * must let the very next participation sweep again. */
+ * here is what keeps the gate from latching: an event whose rounds find enough
+ * anchors must let the participation after it sweep again. The gate stays due
+ * until UWB_NET_DISCOVER_ROUNDS rounds complete the event. */
 void uwb_sweep_gate_discovered(struct uwb_sweep_gate *g, uint32_t now_ms,
                                uint8_t n_found);
 
@@ -265,8 +276,9 @@ struct uwb_net_event {
     uint8_t  n_anchors;
     /* MOTION */
     uint8_t  req_tier;
-    /* Set by the caller every superframe from tag_alert_active()-equivalent
-     * state: true whenever the tag has a HELP/CANCEL frame it wants sent.
+    /* Set by the caller every superframe from tag_alert_pending() (NOT
+     * tag_alert_active(), false while CANCELLING): true whenever the tag has a
+     * HELP/CANCEL frame it wants sent.
      * See UWB_ACT_SEND_ALERT's emission rule below. */
     bool     alert_pending;
 };

@@ -112,3 +112,8 @@ void tag_alert_core_sent(struct tag_alert_core *c, uint32_t now_ms)
         }
     }
 }
+
+bool tag_alert_core_pending(const struct tag_alert_core *c)
+{
+    return c != NULL && c->state != TAG_ALERT_OFF;
+}

@@ -657,6 +657,7 @@ bool pos_last_get(float *x, float *y)
 static struct mpoll_stats mp_stats;
 static struct k_spinlock  mp_lock;
 static volatile uint16_t  mp_gap_us = MPOLL_GAP_US_DEFAULT;
+static volatile uint16_t  mp_base_uus = MPOLL_BASE_UUS;
 static volatile bool      mp_raw;
 static uint16_t           pos7_fix_cnt;
 
@@ -669,11 +670,13 @@ int uwb_mpoll_gap_set(uint16_t us)
     if (us < MPOLL_GAP_US_MIN || us > MPOLL_GAP_US_MAX) {
         return -ERANGE;
     }
+    if (!mpoll_delays_fit(mp_base_uus, us, MPOLL_MAX)) {
+        return -E2BIG;   /* the last response would pass the anchors' 5000 uus */
+    }
     mp_gap_us = us;
     return 0;
 }
 
-static volatile uint16_t mp_base_uus = MPOLL_BASE_UUS;
 static volatile uint16_t mp_rxm_uus  = MPOLL_RX_MARGIN_UUS;
 
 uint16_t uwb_mpoll_base_get(void) { return mp_base_uus; }
@@ -683,6 +686,9 @@ int uwb_mpoll_base_set(uint16_t uus)
 {
     if (!mpoll_base_ok(uus)) {
         return -ERANGE;
+    }
+    if (!mpoll_delays_fit(uus, mp_gap_us, MPOLL_MAX)) {
+        return -E2BIG;   /* the last response would pass the anchors' 5000 uus */
     }
     mp_base_uus = uus;
     return 0;

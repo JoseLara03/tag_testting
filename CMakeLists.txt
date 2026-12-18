@@ -55,6 +55,7 @@ target_sources(app PRIVATE
 
 target_sources_ifdef(CONFIG_TAG_MPOLL_TRACE app PRIVATE
     src/mpoll_trace_core.c
+    src/rtt_cmd.c
 )
 
 target_sources_ifdef(CONFIG_TAG_CAL_MODE app PRIVATE

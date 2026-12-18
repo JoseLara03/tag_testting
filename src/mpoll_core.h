@@ -7,9 +7,14 @@
 #include <stdint.h>
 
 #define MPOLL_MAX               4
-#define MPOLL_BASE_UUS          1000u
+/* T4, bench 2026-12-18 with the polled SPI (8ee2f8b): RX -> re-arm is 142 us,
+ * so a 300 us gap holds every response (556/556 on each live anchor; it was
+ * 800 while the re-arm took ~490 us). The first response needs 1600 uus: at
+ * 1000 the anchor misses its delayed TX for index 0 (0/207; 1300: 127/141;
+ * 1600: 156/156). Change the two together: see mpoll_delays_fit(). */
+#define MPOLL_BASE_UUS          1600u
 #define MPOLL_RESP_AIRTIME_NS   498066u
-#define MPOLL_GAP_US_DEFAULT    800u  /* bench 2026-12-18: the polled capture needs >300 us to re-arm; 800 gave 3-4 of 4 */
+#define MPOLL_GAP_US_DEFAULT    300u
 #define MPOLL_GAP_US_MIN        40u
 #define MPOLL_GAP_US_MAX        2000u
 #define MPOLL_RANGE_NONE        0xFFFFu
@@ -27,6 +32,11 @@ void mpoll_delays_base(uint16_t base_uus, uint16_t gap_us, uint8_t n, uint16_t o
 #define MPOLL_BASE_UUS_MAX      3000u
 #define MPOLL_RXM_UUS_MAX       600u
 bool mpoll_base_ok(uint32_t base_uus);
+/* Largest response delay an anchor accepts (ANCLA: 650..5000 uus); a later
+ * one is refused there and reads as silence here. */
+#define MPOLL_DELAY_UUS_MAX     5000u
+/* True when the last of n delays (base + (n-1) * step(gap)) is <= the max. */
+bool mpoll_delays_fit(uint32_t base_uus, uint32_t gap_us, uint8_t n);
 bool mpoll_rxm_ok(uint32_t margin_uus);
 /* dwt_setrxaftertxdelay() value (counted from the END of the poll TX):
  * base - resp_shr - poll_tail - margin. Negative when infeasible. */

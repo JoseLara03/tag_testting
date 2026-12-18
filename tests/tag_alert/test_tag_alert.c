@@ -88,6 +88,31 @@ static void test_cancel_keeps_epoch_and_stops_after_n(void)
     CHECK(tag_alert_core_due(&c, now, &st, &ep, &rep) == false);
 }
 
+/* Bench 2026-12-18 (H7): the runner fed the FSM's alert_pending from
+ * tag_alert_active(), which is false while CANCELLING, so no CANCEL frame was
+ * ever sent, the core never reached OFF, the NVS record stayed active and every
+ * reboot resumed the cancelled HELP. "A frame is still owed" is its own
+ * predicate: HELP or CANCELLING, until the last CANCEL is sent. */
+static void test_pending_covers_cancelling(void)
+{
+    struct tag_alert_core c;
+    uint32_t now = 0;
+
+    tag_alert_core_init(&c, 0);
+    CHECK(!tag_alert_core_pending(&c));
+    tag_alert_core_raise(&c, now);
+    CHECK(tag_alert_core_pending(&c));
+    tag_alert_core_cancel(&c, now);
+    for (unsigned i = 0; i < ALERT_CANCEL_REPEATS; i++) {
+        CHECK(tag_alert_core_pending(&c));   /* a CANCEL is still owed */
+        CHECK(tag_alert_core_due(&c, now, NULL, NULL, NULL));
+        tag_alert_core_sent(&c, now);
+        now += ALERT_REPEAT_MS;
+    }
+    CHECK(c.state == TAG_ALERT_OFF);
+    CHECK(!tag_alert_core_pending(&c));
+}
+
 static void test_cancel_from_off_is_noop(void)
 {
     struct tag_alert_core c;
@@ -229,6 +254,7 @@ int main(void)
     test_help_repeats_forever();
     test_cancel_keeps_epoch_and_stops_after_n();
     test_cancel_from_off_is_noop();
+    test_pending_covers_cancelling();
     test_raise_during_cancelling_starts_new_epoch();
     test_now_ms_wrap();
     test_record_roundtrip();

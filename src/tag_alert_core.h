@@ -70,4 +70,9 @@ bool tag_alert_core_due(struct tag_alert_core *c, uint32_t now_ms,
 /* Call after a successful TX: advances repeat_seq / counts down cancels. */
 void tag_alert_core_sent(struct tag_alert_core *c, uint32_t now_ms);
 
+/* True while a frame is still owed: HELP (repeats forever) or CANCELLING
+ * (until the last of ALERT_CANCEL_REPEATS is sent). This, not "HELP active",
+ * is what makes the runner schedule UWB_ACT_SEND_ALERT. */
+bool tag_alert_core_pending(const struct tag_alert_core *c);
+
 #endif /* TAG_ALERT_CORE_H */

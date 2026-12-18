@@ -7,6 +7,11 @@
 #include "ble_log.h"
 #include "uwb_net_runner.h"   /* uwb_radio_sleep_enabled() -- bench-debug escape */
 
+#if defined(CONFIG_TAG_MPOLL_TRACE)
+#include <zephyr/logging/log.h>
+LOG_MODULE_REGISTER(nus, LOG_LEVEL_INF);
+#endif
+
 static volatile struct bt_conn *current_conn;
 static K_SEM_DEFINE(notif_sem, 0, 1);
 
@@ -151,6 +156,13 @@ static void nus_received(struct bt_conn *conn, const uint8_t *data, uint16_t len
     }
 }
 
+void ble_log_inject(const uint8_t *data, uint16_t len)
+{
+    if (rx_handler) {
+        rx_handler(data, len);
+    }
+}
+
 static void nus_send_enabled(enum bt_nus_send_status status)
 {
     if (status == BT_NUS_SEND_STATUS_ENABLED) {
@@ -196,6 +208,22 @@ void ble_log_wait_ready(void)
 void ble_log_send_raw(const uint8_t *buf, uint16_t len)
 {
     struct bt_conn *conn = (struct bt_conn *)current_conn;
+
+#if defined(CONFIG_TAG_MPOLL_TRACE)
+    /* Bench: mirror every NUS string to the RTT log, so command replies are
+     * readable with no BLE central (commands arrive via src/rtt_cmd.c). */
+    if (buf != NULL && len > 0) {
+        char t[48];
+        uint16_t n = (len < sizeof(t) - 1) ? len : (uint16_t)(sizeof(t) - 1);
+
+        memcpy(t, buf, n);
+        while (n > 0 && (t[n - 1] == '\n' || t[n - 1] == '\r')) {
+            n--;
+        }
+        t[n] = '\0';
+        LOG_INF("NUS %s", t);
+    }
+#endif
 
     if (!conn || buf == NULL || len == 0) {
         return;

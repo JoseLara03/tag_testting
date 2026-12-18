@@ -27,6 +27,10 @@ void ble_log_send_raw(const uint8_t *buf, uint16_t len);
  * for every write the central sends. Pass NULL to unregister. */
 void ble_log_set_rx_handler(ble_rx_handler_t handler);
 
+/* Bench only (CONFIG_TAG_MPOLL_TRACE): feed a command line to the registered
+ * handler as if it had arrived over NUS (src/rtt_cmd.c). */
+void ble_log_inject(const uint8_t *data, uint16_t len);
+
 /* Open a bounded (60 s) advertising window. The tag does not advertise at boot:
  * continuous connectable advertising costs ~150 uA of a 250 uA budget for a
  * diagnostics-only channel. Called from the button single-press gesture (the
