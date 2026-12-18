@@ -81,6 +81,13 @@ bool     uwb_mpoll_raw_get(void);
 void     uwb_mpoll_raw_set(bool on);
 uint16_t uwb_mpoll_gap_get(void);
 int      uwb_mpoll_gap_set(uint16_t us);   /* -ERANGE outside MPOLL_GAP_US_MIN..MAX */
+/* `mp base <uus>` / `mp rxm <uus>`: delay of the first response (default
+ * MPOLL_BASE_UUS) and how long RX is on before its preamble (default 250).
+ * -ERANGE outside mpoll_base_ok() / mpoll_rxm_ok(). */
+uint16_t uwb_mpoll_base_get(void);
+int      uwb_mpoll_base_set(uint16_t uus);
+uint16_t uwb_mpoll_rxm_get(void);
+int      uwb_mpoll_rxm_set(uint16_t uus);
 /* Pointer to the live statistics (plan API); read it only for a quick look. */
 const struct mpoll_stats *uwb_mpoll_stats(void);
 /* Consistent snapshot, safe from any thread. */

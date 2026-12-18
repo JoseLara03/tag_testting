@@ -366,6 +366,30 @@ int uwb_trace_spi_probe(uint32_t *us_128b, uint32_t *us_4b, uint32_t *spim_freq_
 }
 #endif /* CONFIG_TAG_MPOLL_TRACE */
 
+static void mp_note_e0(uint8_t seen, bool idx0_ok);   /* defined with the statistics below */
+
+/* What the receiver saw, as MPOLL_E0_* bits, from one SYS_STATUS read. */
+static uint8_t mp_err_bits(uint32_t st)
+{
+    uint8_t b = 0;
+
+    if (st & DWT_INT_RXPHE_BIT_MASK) {
+        b |= MPOLL_E0_PHE;
+    }
+    if (st & (DWT_INT_RXFCE_BIT_MASK | DWT_INT_RXFSL_BIT_MASK)) {
+        b |= MPOLL_E0_FCE;
+    }
+    if (st & DWT_INT_RXSTO_BIT_MASK) {
+        b |= MPOLL_E0_SFDTO;
+    }
+    if (st & ((SYS_STATUS_ALL_RX_ERR | SYS_STATUS_ALL_RX_TO) &
+              ~(DWT_INT_RXPHE_BIT_MASK | DWT_INT_RXFCE_BIT_MASK |
+                DWT_INT_RXFSL_BIT_MASK | DWT_INT_RXSTO_BIT_MASK))) {
+        b |= MPOLL_E0_OTHER;
+    }
+    return b;
+}
+
 int uwb_mpoll_exchange(uint16_t my_addr, const uint16_t *addr, uint8_t n,
                        uint16_t gap_us, struct mpoll_resp out[])
 {
@@ -385,7 +409,10 @@ int uwb_mpoll_exchange(uint16_t my_addr, const uint16_t *addr, uint8_t n,
     uint16_t delays[MPOLL_MAX];
     struct uwb_anchor_slot slots[MPOLL_MAX];
 
-    mpoll_delays(gap_us, n, delays);
+    uint16_t base_uus = uwb_mpoll_base_get();
+    uint32_t rxm_uus  = uwb_mpoll_rxm_get();
+
+    mpoll_delays_base(base_uus, gap_us, n, delays);
     for (uint8_t i = 0; i < n; i++) {
         slots[i].addr     = addr[i];
         slots[i].delay_us = delays[i];   /* interpreted in uus (spec) */
@@ -404,10 +431,14 @@ int uwb_mpoll_exchange(uint16_t my_addr, const uint16_t *addr, uint8_t n,
      * BASE - SHR after it, and the poll's own tail (PHR + payload + FCS)
      * still has to go out. dwt_setrxaftertxdelay() counts from the END of the
      * poll, so: BASE - SHR - tail - margin. For n = 4 (31 B + FCS) that is
-     * 1000 - 262 - 352 - 100 = 286 uus. */
+     * 1000 - 262 - 352 - 250 = 136 uus. (The tail estimate ignores the
+     * Reed-Solomon parity: the real tail is ~27 uus longer, so RX is really on
+     * ~277 uus early, not 250.) base and margin are the `mp base` / `mp rxm`
+     * knobs. */
     uint32_t poll_tail_uus = (uint32_t)(plen + FCS_LEN) * MPOLL_BYTE_UUS + MPOLL_PHR_UUS;
-    uint32_t rx_delay_uus  = MPOLL_BASE_UUS - MPOLL_RESP_SHR_UUS - poll_tail_uus -
-                             MPOLL_RX_MARGIN_UUS;
+    int32_t  rx_delay_s    = mpoll_rx_delay_uus(base_uus, MPOLL_RESP_SHR_UUS,
+                                                poll_tail_uus, rxm_uus);
+    uint32_t rx_delay_uus  = rx_delay_s > 0 ? (uint32_t)rx_delay_s : 1u;
 
     /* Window: until the last response is due plus a tail, measured from the
      * poll TX; the poll itself is ~0.4 ms. 1 uus = 1.0256 us. */
@@ -440,6 +471,7 @@ int uwb_mpoll_exchange(uint16_t my_addr, const uint16_t *addr, uint8_t n,
 
     int64_t t_end = k_uptime_get() + win_ms;
     uint8_t k = 0;
+    uint8_t seen0 = 0;   /* MPOLL_E0_* bits seen before the first matching response */
 
     while (k < n && k_uptime_get() < t_end) {
         uint32_t st = dwt_readsysstatuslo();
@@ -486,8 +518,13 @@ int uwb_mpoll_exchange(uint16_t my_addr, const uint16_t *addr, uint8_t n,
                 c->data[6] == (uint8_t)(my_addr >> 8)) {
                 c->len = len;
                 k++;
+            } else if (k == 0u) {
+                seen0 |= MPOLL_E0_FOREIGN;
             }
         } else if (st & (SYS_STATUS_ALL_RX_ERR | SYS_STATUS_ALL_RX_TO)) {
+            if (k == 0u) {
+                seen0 |= mp_err_bits(st);
+            }
             dwt_writesysstatuslo(SYS_STATUS_ALL_RX_ERR | SYS_STATUS_ALL_RX_TO);
             (void)dwt_rxenable(DWT_START_RX_IMMEDIATE);
         }
@@ -541,6 +578,7 @@ int uwb_mpoll_exchange(uint16_t my_addr, const uint16_t *addr, uint8_t n,
         }
     }
     ret = answered;
+    mp_note_e0(seen0, out[0].ok);
 #ifdef CONFIG_TAG_MPOLL_TRACE
     /* RTT diagnostic (rtt.conf build only): one line per exchange, then one
      * per captured frame with its raw bytes and the range it gave. */
@@ -633,6 +671,38 @@ int uwb_mpoll_gap_set(uint16_t us)
     }
     mp_gap_us = us;
     return 0;
+}
+
+static volatile uint16_t mp_base_uus = MPOLL_BASE_UUS;
+static volatile uint16_t mp_rxm_uus  = MPOLL_RX_MARGIN_UUS;
+
+uint16_t uwb_mpoll_base_get(void) { return mp_base_uus; }
+uint16_t uwb_mpoll_rxm_get(void) { return mp_rxm_uus; }
+
+int uwb_mpoll_base_set(uint16_t uus)
+{
+    if (!mpoll_base_ok(uus)) {
+        return -ERANGE;
+    }
+    mp_base_uus = uus;
+    return 0;
+}
+
+int uwb_mpoll_rxm_set(uint16_t uus)
+{
+    if (!mpoll_rxm_ok(uus)) {
+        return -ERANGE;
+    }
+    mp_rxm_uus = uus;
+    return 0;
+}
+
+static void mp_note_e0(uint8_t seen, bool idx0_ok)
+{
+    k_spinlock_key_t k = k_spin_lock(&mp_lock);
+
+    mpoll_stats_e0(&mp_stats, seen, idx0_ok);
+    k_spin_unlock(&mp_lock, k);
 }
 
 const struct mpoll_stats *uwb_mpoll_stats(void) { return &mp_stats; }

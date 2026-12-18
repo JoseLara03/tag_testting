@@ -113,7 +113,11 @@ static void cmd_tier(const char *arg)
  *                      SPIM1 FREQUENCY register
  *   "mp rst"        -> clear the statistics
  *   "mp gap <us>"   -> gap between responses (MPOLL_GAP_US_MIN..MAX)
- *   "mp raw on|off" -> publish unsolved ranges (RAW POS7) */
+ *   "mp base [uus]" -> delay of the first response after the poll (default 1000)
+ *   "mp rxm [uus]"  -> RX-on lead before the first response preamble (default 250)
+ *   "mp raw on|off" -> publish unsolved ranges (RAW POS7)
+ * "mp" also prints E0/E1/E2: index-0 misses and what RX saw before the first
+ * response (see cmd_mp). */
 static uint32_t cap_u(uint32_t v, uint32_t max)
 {
 	return v > max ? max : v;
@@ -133,6 +137,19 @@ static bool cmd_mp(const char *buf)
 				 (unsigned)cap_u(s.miss[i], 999999u));
 			ble_log_send(msg);
 		}
+		/* Index-0 misses and what RX saw before the first response:
+		 * E0 m<misses> n<nothing heard>; E1 p<PHR err> f<FCS/RS err>;
+		 * E2 s<SFD timeout> o<other err/timeout> g<good foreign frame>
+		 * (a miss with several kinds counts in each). */
+		snprintf(msg, sizeof(msg), "E0 m%u n%u\n",
+			 (unsigned)cap_u(s.e0_miss, 99999u), (unsigned)cap_u(s.e0_none, 99999u));
+		ble_log_send(msg);
+		snprintf(msg, sizeof(msg), "E1 p%u f%u\n",
+			 (unsigned)cap_u(s.e0_phe, 99999u), (unsigned)cap_u(s.e0_fce, 99999u));
+		ble_log_send(msg);
+		snprintf(msg, sizeof(msg), "E2 s%u o%u g%u\n", (unsigned)cap_u(s.e0_sto, 999u),
+			 (unsigned)cap_u(s.e0_oth, 999u), (unsigned)cap_u(s.e0_fgn, 999u));
+		ble_log_send(msg);
 		if (s.solve_n == 0) {
 			ble_log_send("SOL 0\n");
 		} else {
@@ -220,6 +237,36 @@ static bool cmd_mp(const char *buf)
 			return true;
 		}
 		snprintf(msg, sizeof(msg), "MP gap %u\n", (unsigned)v);
+		ble_log_send(msg);
+		return true;
+	}
+	if (strncmp(buf, "mp base", 7) == 0 || strncmp(buf, "mp rxm", 6) == 0) {
+		bool is_base = buf[3] == 'b';
+		const char *p = buf + (is_base ? 7 : 6);
+		uint32_t v;
+
+		if (*p == '\0') {
+			snprintf(msg, sizeof(msg), "MP %s %u\n", is_base ? "base" : "rxm",
+				 (unsigned)(is_base ? uwb_mpoll_base_get() : uwb_mpoll_rxm_get()));
+			ble_log_send(msg);
+			return true;
+		}
+		if (*p != ' ') {
+			return false;
+		}
+		p++;
+		if (!parse_u32(&p, &v) || *p != '\0' || v > 0xFFFFu ||
+		    (is_base ? uwb_mpoll_base_set((uint16_t)v) : uwb_mpoll_rxm_set((uint16_t)v)) != 0) {
+			if (is_base) {
+				snprintf(msg, sizeof(msg), "MP base %u-%u\n",
+					 (unsigned)MPOLL_BASE_UUS_MIN, (unsigned)MPOLL_BASE_UUS_MAX);
+			} else {
+				snprintf(msg, sizeof(msg), "MP rxm 0-%u\n", (unsigned)MPOLL_RXM_UUS_MAX);
+			}
+			ble_log_send(msg);
+			return true;
+		}
+		snprintf(msg, sizeof(msg), "MP %s %u\n", is_base ? "base" : "rxm", (unsigned)v);
 		ble_log_send(msg);
 		return true;
 	}

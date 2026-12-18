@@ -135,8 +135,50 @@ static void test_read_header(void)
 	CHECK(mpoll_dw_read_header(0x1FFFFFFu, h) < 0);   /* file > 0x1F */
 }
 
+static void test_base_and_rx_delay(void)
+{
+	uint16_t d[4];
+
+	mpoll_delays_base(1300, 60, 4, d);
+	CHECK(d[0] == 1300 && d[1] == 1845 && d[2] == 2390 && d[3] == 2935);
+	mpoll_delays_base(MPOLL_BASE_UUS, 60, 4, d);
+	CHECK(d[0] == 1000 && d[3] == 2635);
+	/* default build: n=4, 31 B + FCS -> tail 352; 1000-262-352-250 */
+	CHECK(mpoll_rx_delay_uus(1000, 262, 352, 250) == 136);
+	CHECK(mpoll_rx_delay_uus(1300, 262, 352, 250) == 436);
+	CHECK(mpoll_rx_delay_uus(1000, 262, 352, 0) == 386);
+	/* infeasible -> negative, the caller clamps */
+	CHECK(mpoll_rx_delay_uus(700, 262, 352, 250) < 0);
+	CHECK(mpoll_base_ok(MPOLL_BASE_UUS_MIN) && mpoll_base_ok(MPOLL_BASE_UUS_MAX));
+	CHECK(!mpoll_base_ok(MPOLL_BASE_UUS_MIN - 1u) && !mpoll_base_ok(MPOLL_BASE_UUS_MAX + 1u));
+	CHECK(mpoll_rxm_ok(0) && mpoll_rxm_ok(MPOLL_RXM_UUS_MAX) && !mpoll_rxm_ok(MPOLL_RXM_UUS_MAX + 1u));
+}
+
+static void test_e0_stats(void)
+{
+	struct mpoll_stats s;
+
+	mpoll_stats_reset(&s);
+	mpoll_stats_e0(&s, 0u, true);               /* index 0 answered: nothing counted */
+	CHECK(s.e0_miss == 0 && s.e0_none == 0 && s.e0_phe == 0 && s.e0_fce == 0 &&
+	      s.e0_sto == 0 && s.e0_oth == 0 && s.e0_fgn == 0);
+	mpoll_stats_e0(&s, 0u, false);              /* missed, nothing heard */
+	CHECK(s.e0_none == 1);
+	mpoll_stats_e0(&s, MPOLL_E0_PHE | MPOLL_E0_SFDTO, false);   /* each bit counts */
+	CHECK(s.e0_phe == 1 && s.e0_sto == 1 && s.e0_none == 1);
+	mpoll_stats_e0(&s, MPOLL_E0_FCE | MPOLL_E0_OTHER | MPOLL_E0_FOREIGN, false);
+	CHECK(s.e0_fce == 1 && s.e0_oth == 1 && s.e0_fgn == 1);
+	mpoll_stats_e0(&s, MPOLL_E0_PHE, true);     /* answered despite noise: not a miss */
+	CHECK(s.e0_phe == 1);
+	CHECK(s.e0_miss == 3);
+	mpoll_stats_reset(&s);
+	CHECK(s.e0_miss == 0 && s.e0_phe == 0);
+}
+
 int main(void)
 {
+	test_base_and_rx_delay();
+	test_e0_stats();
 	test_step_and_delays();
 	test_range_basic();
 	test_range_wrap();

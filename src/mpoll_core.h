@@ -19,6 +19,19 @@
 uint16_t mpoll_step_uus(uint16_t gap_us);
 /* out[i] = BASE + i * step */
 void mpoll_delays(uint16_t gap_us, uint8_t n, uint16_t out[]);
+/* Same with a runtime base (`mp base`). The anchors accept 650..5000 uus. */
+void mpoll_delays_base(uint16_t base_uus, uint16_t gap_us, uint8_t n, uint16_t out[]);
+/* Runtime knobs. Base: below ~900 the RX-on instant would precede the end of the
+ * 4-anchor poll. rxm = how long RX is on before the first response preamble. */
+#define MPOLL_BASE_UUS_MIN      900u
+#define MPOLL_BASE_UUS_MAX      3000u
+#define MPOLL_RXM_UUS_MAX       600u
+bool mpoll_base_ok(uint32_t base_uus);
+bool mpoll_rxm_ok(uint32_t margin_uus);
+/* dwt_setrxaftertxdelay() value (counted from the END of the poll TX):
+ * base - resp_shr - poll_tail - margin. Negative when infeasible. */
+int32_t mpoll_rx_delay_uus(uint32_t base_uus, uint32_t resp_shr_uus,
+			   uint32_t poll_tail_uus, uint32_t margin_uus);
 /* Same SS-TWR formula as do_one_range_anchor(). */
 float mpoll_range_m(uint32_t poll_tx_lo32, uint32_t resp_rx_lo32,
 		    uint32_t poll_rx_lo32, uint32_t resp_tx_lo32,
@@ -46,7 +59,18 @@ struct mpoll_stats {
 	uint32_t ok[MPOLL_MAX], miss[MPOLL_MAX];
 	uint32_t solve_n, solve_min_us, solve_max_us;
 	uint64_t solve_sum_us;
+	/* Exchanges where index 0 (the first response, at the base delay) was NOT
+	 * answered, and what the receiver saw before the first matching response
+	 * (a miss with several bits counts in each; none = nothing at all). */
+	uint32_t e0_miss, e0_none, e0_phe, e0_fce, e0_sto, e0_oth, e0_fgn;
 };
+/* Bits of the "seen before the first response" mask. */
+#define MPOLL_E0_PHE      0x01u   /* PHR error */
+#define MPOLL_E0_FCE      0x02u   /* FCS or Reed-Solomon error */
+#define MPOLL_E0_SFDTO    0x04u   /* SFD timeout (noise preamble, no SFD) */
+#define MPOLL_E0_OTHER    0x08u   /* any other RX error / timeout bit */
+#define MPOLL_E0_FOREIGN  0x10u   /* a good frame that was not our RESP7 */
+void mpoll_stats_e0(struct mpoll_stats *s, uint8_t seen_mask, bool idx0_ok);
 void mpoll_stats_reset(struct mpoll_stats *s);
 /* bit i of ok_mask = index i answered */
 void mpoll_stats_note(struct mpoll_stats *s, uint8_t n_polled, uint8_t ok_mask);

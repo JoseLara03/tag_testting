@@ -14,12 +14,61 @@ uint16_t mpoll_step_uus(uint16_t gap_us)
 	return (uint16_t)((num + 1025640u) / 1025641u);
 }
 
-void mpoll_delays(uint16_t gap_us, uint8_t n, uint16_t out[])
+void mpoll_delays_base(uint16_t base_uus, uint16_t gap_us, uint8_t n, uint16_t out[])
 {
 	uint16_t step = mpoll_step_uus(gap_us);
 
 	for (uint8_t i = 0; i < n; i++) {
-		out[i] = (uint16_t)(MPOLL_BASE_UUS + (uint32_t)i * step);
+		out[i] = (uint16_t)(base_uus + (uint32_t)i * step);
+	}
+}
+
+void mpoll_delays(uint16_t gap_us, uint8_t n, uint16_t out[])
+{
+	mpoll_delays_base(MPOLL_BASE_UUS, gap_us, n, out);
+}
+
+bool mpoll_base_ok(uint32_t base_uus)
+{
+	return base_uus >= MPOLL_BASE_UUS_MIN && base_uus <= MPOLL_BASE_UUS_MAX;
+}
+
+bool mpoll_rxm_ok(uint32_t margin_uus)
+{
+	return margin_uus <= MPOLL_RXM_UUS_MAX;
+}
+
+int32_t mpoll_rx_delay_uus(uint32_t base_uus, uint32_t resp_shr_uus,
+			   uint32_t poll_tail_uus, uint32_t margin_uus)
+{
+	return (int32_t)base_uus - (int32_t)resp_shr_uus - (int32_t)poll_tail_uus -
+	       (int32_t)margin_uus;
+}
+
+void mpoll_stats_e0(struct mpoll_stats *s, uint8_t seen_mask, bool idx0_ok)
+{
+	if (s == NULL || idx0_ok) {
+		return;
+	}
+	s->e0_miss++;
+	if (seen_mask == 0u) {
+		s->e0_none++;
+		return;
+	}
+	if (seen_mask & MPOLL_E0_PHE) {
+		s->e0_phe++;
+	}
+	if (seen_mask & MPOLL_E0_FCE) {
+		s->e0_fce++;
+	}
+	if (seen_mask & MPOLL_E0_SFDTO) {
+		s->e0_sto++;
+	}
+	if (seen_mask & MPOLL_E0_OTHER) {
+		s->e0_oth++;
+	}
+	if (seen_mask & MPOLL_E0_FOREIGN) {
+		s->e0_fgn++;
 	}
 }
 
