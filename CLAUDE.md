@@ -44,6 +44,54 @@ with `git stash apply <tag>`). The other feature branches were already contained
 in `tdoa` and were deleted. Older mentions of `master` or
 `feat/rtls-scale-tdoa` below mean history that now lives in `tdoa`.
 
+## 2026-12-18: TWR hardening (step 3.5) -- host-tested, NOT run on hardware
+
+**Branch `feat/twr-product`** (both repos). Plan `docs/superpowers/plans/2026-12-18-twr-hardening.md`; **the exit gate is
+`docs/twr-hardening-bench.md` (H1..H10, all `NO EJECUTADO`)**. No protocol or PHY change (`twr_frame` and `uwb_frame_802_15_4z`
+byte-identical in both repos, `cmp` checked). Nothing was flashed; **the tag was not built** (no NCS here), so the first tag build
+is H8. Evidence being fixed: `docs/twr-bench-plans1-3.md` "Resultados de banco, 2026-12-18".
+
+| task | what | commit |
+|---|---|---|
+| T1 | `CONFIG_TAG_MPOLL_TRACE` (default n, `rtt.conf` y), `TRACE_T`, NUS `mp tr` / `mp trrst` / `mp spi`; pure `mpoll_trace_core` | tag `d2b31a1` |
+| T2 | `uwb_read_level_min` (2 register reads) + pure `mpoll_level_from_cia` (host test against the copied full-diag formula, 0 error); RX re-armed before the level read | tag `45dfdfd` |
+| T3 | **DEFERRED** (SPIM3 for the DW3000, DTS/LED change): only if H1 shows RX->re-arm > 400 us after T2 | not done |
+| T4 | **gap 800 -> 300 DEFERRED**: default stays 800 until H1/H2 allow it | not done |
+| T4b | gateway `abcn_mon_note_gap`, per-slot RX re-arm gap in `abcn show`, measured from the thread wake (not from the frame end); `gap_bad` shown | ANCLA `0446dee`, `e9c233b` |
+| T5 | `ANCHOR_TAB_EVICT_ROUNDS = 2 * ANCHOR_TAB_ABCN_PHASES` (8 rounds); edge test pins planner phases `<= ABCN_PHASES - 1` | tag `2498a54`, ANCLA `ec2d0a7` |
+| T6 | STATIC `listen_skip` capped in a TWR cell | tag `b0932b0`, `ffb0d17` |
+| T7 | HELP boot record hardened, `help status` | tag `30735d9` |
+| T8 | traces/`mp ts`/read-error counters behind the Kconfig, dead ISR capture deleted | tag `6927982` |
+| T9 | `twr_cal.py` / `twrcal.py` / `docs/twr-antenna-calibration.md` | ANCLA `c2c4884` |
+| T10 | `survey.py measure` reports requested/skipped/ok/gaps/failed | ANCLA `fcb9b7f`, `e9c233b` |
+
+**Verified (MinGW gcc 6.3, 2026-12-18):** all tag host suites build and pass with `-std=c99 -Wall -Wextra -Werror` except
+`uwb_radio_owner` (no `pthread.h`), including `mpoll_trace` and `anchor_tab`; note `tests/tag_alert` now also links `src/cal_math.c`
+(the boot record's CRC). ANCLA `abcn_mon`, `abcn_sched`, `twr_gw` pass; edge suite **614 tests OK**; gateway production build exit 0,
+no `src/` warning, `dram0_0_seg` 79.28 % of 399108 B (T4b measurement); `cal` build exit 0 at T4b.
+
+**Decisions and deviations:**
+- **T6: cap 5, not 10, plus a realign rule.** The plan's 10 does not divide the 25-superframe period at which the gateway names a
+  still tag, so the tag's listen phase drifts against its naming slot and can meet it only every 50 superframes; 5 divides 25. While
+  the naming is overdue the cap is skipped (skip 1) to realign. `test_twr_static_skip_meets_every_naming_phase` pins it. The cell mode
+  comes from the tag's own persisted `blink_mode` (`blink on|off`), **not** from the beacon as the plan said (a beacon read has
+  nothing reliable before the first beacon). BLINK cells are untouched. This is a stopgap; plan 5 defines real cadences.
+- **T7 (from code only, no hardware):** H1 (a real HELP resumed from NVS) is by design and documented; H2 (corrupt record) hardened
+  (pure `rec_decode` keeps the epoch, never resumes on a bad CRC); H3 (phantom button press) could not be proven from code.
+  `help status` prints `HELP on|off e<epoch>` plus ` boot` when the HELP was resumed at power-up.
+- **T9 identifiability:** from POS7 raw only `b_anchor + b_tag` per anchor is observable; the split is pinned with `tag_bias_mm`
+  (default 0, the whole bias goes to the anchors). `ant_tx` is corrected, `ant_rx` kept (the sum is what SS-TWR sees); the tool needs
+  the CURRENT `ant_tx/ant_rx` in `tape.json`. No tag-side persistence of its own bias. Nothing is written without `--apply`.
+- **T10 root cause (code):** H3 of the plan proven, `measure` skipped already-held pairs and reported them as 0; H1 (TWR-cell guard
+  collision) and H2 (unpositioned anchors) are **unproven**. Review fixes: a pair stored with `n == 0` is asked again, and
+  `--remeasure` drops held ranges only after jobs reported back.
+- **T4b:** the gap is measured from when the gateway thread wakes, not from the frame end, so it understates the true re-arm time;
+  the slot-1/slot-3 anchor swap (H4) tells gateway from anchor/propagation.
+- **Decision rule for the rest:** RX->re-arm > 400 us after T2 => T3 mandatory; T4's gap 300 only after that passes.
+
+**What this does NOT establish:** every number in the bench list. No turnaround time, no ABCN adjacency, no gap-300 result, no
+30-minute still-tag run, no calibration result.
+
 ## 2026-12-18: first TWR bench run (branch `feat/twr-product`, `73b2c88`)
 
 The 1-hop TWR chain works on hardware: passive ABCN discovery -> multi-poll -> `pos_solve()` -> POS7 -> the gateway
@@ -225,7 +273,9 @@ Per-test source sets (the second argument list varies):
 | `tests/uwb_radio_owner/` | `src/uwb_radio_owner.c` — also needs `-Itests/uwb_radio_owner/shim -lpthread` (pthread shim for `k_mutex`/`k_condvar`); covers both managed-mode races and the cal image's unmanaged mode |
 | `tests/uwb_wave_frame/` | `src/uwb_wave_frame.h` — header-only, no `.c` under test |
 | `tests/alert_relay/` | `src/alert_relay.c` + `src/uwb_frame_802_15_4z.c` (the latter for `struct uwb_alert`) |
-| `tests/tag_alert/` | `src/tag_alert_core.c` |
+| `tests/tag_alert/` | `src/tag_alert_core.c src/cal_math.c` (the boot record's CRC) |
+| `tests/mpoll_trace/` | `src/mpoll_trace_core.c` |
+| `tests/anchor_tab/` | `src/anchor_tab.c` |
 
 `pos_solver.c` **is now host-testable.** It used to depend on CMSIS-DSP (`arm_mat_inverse_f32`), which is why `pos_residual.c` was split out; the Gauss-Newton rewrite (2026-08-22) needs only a closed-form 2x2 inverse, so CMSIS is gone from it. `pos_residual.c` stays a separate file — the split costs nothing and `pos_solver.c` still uses it. `CONFIG_CMSIS_DSP` remains in `prj.conf` but nothing in the positioning path uses it any more. On-target math checks still go through `cal selftest` over BLE NUS.
 
