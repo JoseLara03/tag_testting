@@ -309,6 +309,67 @@ void uwb_mpoll_trace_get(struct uwb_mpoll_trace *out)
     k_spin_unlock(&mp_trace_lock, key);
 }
 
+#ifdef CONFIG_TAG_MPOLL_TRACE
+/* ---- Step-timing trace (T1 of the TWR hardening plan) ---- */
+#include <nrf.h>
+#include "deca_spi.h"
+
+static struct mpoll_trace tr_state;
+static struct k_spinlock  tr_lock;
+static bool                tr_ready;
+
+void uwb_trace_mark(uint8_t tag)
+{
+    uint32_t cyc = k_cycle_get_32();   /* stamp first: the lock is not part of the step */
+    k_spinlock_key_t key = k_spin_lock(&tr_lock);
+
+    if (!tr_ready) {
+        mpoll_trace_init(&tr_state, sys_clock_hw_cycles_per_sec() / 1000000u);
+        tr_ready = true;
+    }
+    mpoll_trace_mark(&tr_state, tag, cyc);
+    k_spin_unlock(&tr_lock, key);
+}
+
+void uwb_trace_get(struct mpoll_trace *out)
+{
+    k_spinlock_key_t key = k_spin_lock(&tr_lock);
+
+    if (!tr_ready) {
+        mpoll_trace_init(&tr_state, sys_clock_hw_cycles_per_sec() / 1000000u);
+        tr_ready = true;
+    }
+    *out = tr_state;
+    k_spin_unlock(&tr_lock, key);
+}
+
+void uwb_trace_reset(void)
+{
+    k_spinlock_key_t key = k_spin_lock(&tr_lock);
+
+    if (tr_ready) {
+        mpoll_trace_reset(&tr_state);
+    }
+    k_spin_unlock(&tr_lock, key);
+}
+
+/* 0xC0000 is the first CIA diagnostics register (IP_TOA_LO): header 0x58 0x00
+ * is "read, extended address, file 0x0C, offset 0". 128 bytes of it cost the
+ * same as the 108-byte bursts dwt_readdiagnostics() issues. */
+int uwb_trace_spi_probe(uint32_t *us_128b, uint32_t *spim_freq_reg)
+{
+    static uint8_t buf[128];
+    uint8_t hdr[2] = { 0x58u, 0x00u };
+    uint32_t t0 = k_cycle_get_32();
+    int ret = readfromspi(2, hdr, sizeof(buf), buf);
+    uint32_t t1 = k_cycle_get_32();
+
+    *us_128b = (uint32_t)(((uint64_t)(t1 - t0) * 1000000ULL) / sys_clock_hw_cycles_per_sec());
+    *spim_freq_reg = ((NRF_SPIM_Type *)DT_REG_ADDR(DT_NODELABEL(spi1)))->FREQUENCY;
+    return ret;
+}
+#endif /* CONFIG_TAG_MPOLL_TRACE */
+
 int uwb_mpoll_exchange(uint16_t my_addr, const uint16_t *addr, uint8_t n,
                        uint16_t gap_us, struct mpoll_resp out[])
 {
@@ -392,6 +453,7 @@ int uwb_mpoll_exchange(uint16_t my_addr, const uint16_t *addr, uint8_t n,
             dwt_writesysstatuslo(DWT_INT_TXFRS_BIT_MASK);
         }
         if (st & DWT_INT_RXFCG_BIT_MASK) {
+            TRACE_T(MPT_MP_RX_DET);
             uint16_t flen = dwt_getframelength();   /* includes the FCS */
             bool     good = flen >= (uint16_t)(TWR_RESP_LEN + FCS_LEN) &&
                             flen <= (uint16_t)(MP_CAP_LEN + FCS_LEN);
@@ -401,12 +463,16 @@ int uwb_mpoll_exchange(uint16_t my_addr, const uint16_t *addr, uint8_t n,
             /* Timestamp, clock offset and data before the re-arm. */
             if (good) {
                 c->rx_ts_lo32 = dwt_readrxtimestamplo32();
+                TRACE_T(MPT_MP_RD_TS);          /* includes dwt_getframelength() */
                 c->clk_off    = (int32_t)dwt_readclockoffset();
+                TRACE_T(MPT_MP_RD_DIAG);        /* this path's "diagnostic" is the clock offset */
                 memset(c->data, 0xA5, sizeof(c->data));
                 dwt_readrxdata(c->data, len, 0);
+                TRACE_T(MPT_MP_RD_DATA);
             }
             dwt_writesysstatuslo(SYS_STATUS_ALL_RX_GOOD);
             (void)dwt_rxenable(DWT_START_RX_IMMEDIATE);
+            TRACE_T(MPT_MP_REARM);
             /* Byte compares only: type 0xF4 at [9], dest (LE) at [5..6]. A
              * foreign frame must not use up a capture slot. */
             if (good && c->data[9] == TWR_FRAME_TYPE_RESP &&

@@ -11,6 +11,16 @@ config TAG_CAL_MODE
 
 	  Never ship this. It holds no network seat and reports no position.
 
+config TAG_MPOLL_TRACE
+	bool "Multi-poll / ABCN diagnostic traces"
+	help
+	  Compiles in the temporary bench diagnostics of the TWR receive path:
+	  the RTT LOG_INF lines of every multi-poll and every ABCN heard, the
+	  per-step timing marks (TRACE_T, `mp tr`, `mp trrst`, `mp spi`) and the raw
+	  timestamp dump `mp ts`.
+
+	  Off in production. rtt.conf turns it on.
+
 endmenu
 
 source "Kconfig.zephyr"

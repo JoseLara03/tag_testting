@@ -342,6 +342,12 @@ uint64_t uwb_radio_last_rx_ts40(void)
  * Enable DW3000 RX and wait up to timeout_ms for a frame.
  * Returns frame length on success, -ETIMEDOUT on timeout, -EIO on RX error.
  */
+#ifdef CONFIG_TAG_MPOLL_TRACE
+/* Set when a frame's data has been read, cleared when the receiver is armed
+ * again: the delta between the two is the ABCN path's RX -> re-armed time. */
+static bool trace_rearm_pending;
+#endif
+
 int uwb_radio_rx_beacon(uint8_t *buf, size_t buf_len, uint32_t timeout_ms)
 {
     /* Beacon window: no hardware RX/preamble timeout; the kernel timeout in
@@ -351,6 +357,12 @@ int uwb_radio_rx_beacon(uint8_t *buf, size_t buf_len, uint32_t timeout_ms)
     dwt_setpreambledetecttimeout(0);
     dwt_setinterrupt(INT_RX_PHASE, 0, DWT_ENABLE_INT_ONLY);
     dwt_rxenable(DWT_START_RX_IMMEDIATE);
+#ifdef CONFIG_TAG_MPOLL_TRACE
+    if (trace_rearm_pending) {
+        trace_rearm_pending = false;
+        TRACE_T(MPT_AB_REARM);
+    }
+#endif
 
     irq_evt_t evt = wait_event(K_MSEC(timeout_ms));
 
@@ -358,6 +370,7 @@ int uwb_radio_rx_beacon(uint8_t *buf, size_t buf_len, uint32_t timeout_ms)
         dwt_writesysstatuslo(SYS_STATUS_ALL_RX_TO | SYS_STATUS_ALL_RX_ERR);
         return -ETIMEDOUT;
     }
+    TRACE_T(MPT_AB_RX_DET);
 
     /* Read before dwt_readrxdata()/status clear: this is the RX timestamp
      * register, not the data FIFO, so ordering against those two does not
@@ -373,6 +386,7 @@ int uwb_radio_rx_beacon(uint8_t *buf, size_t buf_len, uint32_t timeout_ms)
             last_rx_ts40 = (last_rx_ts40 << 8) | ts[i];
         }
     }
+    TRACE_T(MPT_AB_RD_TS);
 
     uint16_t flen = dwt_getframelength();   /* includes 2-byte FCS */
 
@@ -383,7 +397,11 @@ int uwb_radio_rx_beacon(uint8_t *buf, size_t buf_len, uint32_t timeout_ms)
 
     uint16_t dlen = (uint16_t)(flen - FCS_LEN);
     dwt_readrxdata(buf, dlen, 0);
+    TRACE_T(MPT_AB_RD_DATA);
     dwt_writesysstatuslo(DWT_INT_RXFCG_BIT_MASK);
+#ifdef CONFIG_TAG_MPOLL_TRACE
+    trace_rearm_pending = true;   /* the next rxenable closes this sequence */
+#endif
     return (int)dlen;
 }
 
@@ -935,6 +953,7 @@ static void runner_fn(void *p1, void *p2, void *p3)
 
                 /* Level first: nothing may arm another RX before this read. */
                 lvl = last_frame_level();
+                TRACE_T(MPT_AB_RD_DIAG);
                 ab_rx_total++;
                 if (want_discover &&
                     twr_abcn_parse(sync_rx_buf, (size_t)len, &asrc, &ab,

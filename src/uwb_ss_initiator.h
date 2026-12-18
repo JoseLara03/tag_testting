@@ -8,6 +8,9 @@
 #include "pos_solver.h"
 #include "mpoll_core.h"
 #include "uwb_dl.h"
+#ifdef CONFIG_TAG_MPOLL_TRACE
+#include "mpoll_trace_core.h"
+#endif
 
 /* Start the interrupt-driven SS-TWR initiator (spawns ranging + BLE threads).
  * Call after uwb_init() has configured the DW3000 PHY. */
@@ -97,6 +100,23 @@ struct uwb_mpoll_trace {
     } e[MPOLL_MAX];
 };
 void     uwb_mpoll_trace_get(struct uwb_mpoll_trace *out);
+
+/* ---- Step-timing trace (CONFIG_TAG_MPOLL_TRACE only) ----
+ * TRACE_T(tag) stamps k_cycle_get_32() against `tag` (enum mpoll_trace_tag);
+ * the deltas between consecutive marks accumulate per step and are read with
+ * `mp tr` (reset with `mp trrst`). Without the Kconfig it compiles to nothing.
+ * Safe from any context: a spinlock around a few stores. */
+#ifdef CONFIG_TAG_MPOLL_TRACE
+void uwb_trace_mark(uint8_t tag);
+void uwb_trace_get(struct mpoll_trace *out);
+void uwb_trace_reset(void);
+/* `mp spi`: time one 128-byte SPI read of the CIA diagnostics block and read
+ * SPIM1's FREQUENCY register. Returns -errno on a failed transfer. */
+int  uwb_trace_spi_probe(uint32_t *us_128b, uint32_t *spim_freq_reg);
+#define TRACE_T(tag) uwb_trace_mark((uint8_t)(tag))
+#else
+#define TRACE_T(tag) do { } while (0)
+#endif
 
 /* Transmit one TDoA BLINK (0xF0) with the tag's granted short address -- the
  * same address its POS frames use, which is how the gateway resolves a stable
