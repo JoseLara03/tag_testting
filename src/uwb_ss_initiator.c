@@ -148,16 +148,22 @@ static void cb_rxok(const dwt_cb_data_t *d)
         bool     good = (k < mp_max) &&
                         flen >= (uint16_t)(TWR_RESP_LEN + FCS_LEN) &&
                         flen <= (uint16_t)(MP_CAP_LEN + FCS_LEN);
-        /* Re-arm FIRST: the registers read below (RX timestamp, clock
-         * offset, the data buffer) are not overwritten until the next frame's
-         * RMARKER / PHR, at least one preamble (~260 us) away, while every SPI
-         * transaction spent before the re-arm eats the 60 us gap. Whether the
-         * frame is really a RESP7 for us is only known after the read, so the
-         * receiver is always re-armed here and switched off below once the
-         * last wanted frame has been captured. */
+        /* RX timestamp and clock offset BEFORE the re-arm, the data after.
+         * The clock offset comes from the carrier integrator, which restarts
+         * with the next receive: read after dwt_rxenable() it was garbage, and
+         * SS-TWR multiplies it by the turnaround (>= 1000 uus), so every range
+         * came out tens of metres off (bench, 2026-12-18: all RAW ranges 0 or
+         * saturated). The two short reads cost tens of microseconds, which is
+         * why the gap between responses must stay well above that (`mp gap`,
+         * 300 us measured good). The data buffer is safe until the next PHR.
+         * Whether the frame is really a RESP7 for us is only known after the
+         * data read, so the receiver is always re-armed here and switched off
+         * below once the last wanted frame has been captured. */
         if (good) {
             struct mp_capture *c = &mp_cap[k];
-            uint8_t len = (uint8_t)(flen - FCS_LEN);
+            uint8_t  len   = (uint8_t)(flen - FCS_LEN);
+            uint32_t ts    = dwt_readrxtimestamplo32();
+            int32_t  coff  = (int32_t)dwt_readclockoffset();
 
             (void)dwt_rxenable(DWT_START_RX_IMMEDIATE);
             dwt_readrxdata(c->data, len, 0);
@@ -166,8 +172,8 @@ static void cb_rxok(const dwt_cb_data_t *d)
             if (c->data[9] == TWR_FRAME_TYPE_RESP &&
                 c->data[5] == (uint8_t)(mp_my_addr & 0xFFu) &&
                 c->data[6] == (uint8_t)(mp_my_addr >> 8)) {
-                c->rx_ts_lo32 = dwt_readrxtimestamplo32();
-                c->clk_off    = (int32_t)dwt_readclockoffset();
+                c->rx_ts_lo32 = ts;
+                c->clk_off    = coff;
                 c->len        = len;
                 mp_ncap = (uint8_t)(k + 1u);
                 if ((uint8_t)(k + 1u) >= mp_max) {
