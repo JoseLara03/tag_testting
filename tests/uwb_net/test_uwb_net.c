@@ -1158,15 +1158,16 @@ static void test_dl_survives_rejoin(void)
 
 /* ---- hardening T6: a still tag in a TWR cell keeps its seat ---- */
 
-static void test_twr_static_skip_capped_at_10(void)
+static void test_twr_static_skip_capped(void)
 {
 	struct uwb_net_ctx c;
 
 	uwb_net_reset_tier_params();
 	to_ranging(&c, UWB_TIER_IDLE);
 	c.blink_mode = false;                                 /* TWR cell */
-	CHECK(UWB_TWR_STATIC_SKIP_CAP == 10u);
-	CHECK(uwb_net_effective_skip(&c, UWB_TIER_IDLE) == 10u);
+	CHECK(UWB_TWR_STATIC_SKIP_CAP == 5u);
+	CHECK(UWB_NET_PERIOD_IDLE % UWB_TWR_STATIC_SKIP_CAP == 0u);
+	CHECK(uwb_net_effective_skip(&c, UWB_TIER_IDLE) == 5u);
 	/* MOVING is untouched: every superframe. */
 	CHECK(uwb_net_effective_skip(&c, UWB_TIER_FAST) == 1u);
 	/* A configured value under the cap passes through; one over it is capped,
@@ -1176,7 +1177,7 @@ static void test_twr_static_skip_capped_at_10(void)
 	CHECK(uwb_net_effective_skip(&c, UWB_TIER_IDLE) == 4u);
 	p.listen_skip = 300u;
 	uwb_net_set_tier_params(UWB_TIER_IDLE, &p);
-	CHECK(uwb_net_effective_skip(&c, UWB_TIER_IDLE) == 10u);
+	CHECK(uwb_net_effective_skip(&c, UWB_TIER_IDLE) == 5u);
 	uwb_net_reset_tier_params();
 }
 
@@ -1233,6 +1234,48 @@ static void test_twr_static_renews_before_lease_half(void)
 	CHECK(renewals >= 4);                              /* ~every 40 superframes */
 }
 
+/* The gateway names a still tag every UWB_NET_PERIOD_IDLE superframes at a fixed
+ * phase (gw_core.c: next_due += period_sf; gw_core_period_tier(): the tag's
+ * listen period must DIVIDE the naming period). For every naming phase and tag
+ * start offset the tag must see itself named at least once per naming period
+ * once settled, and never fall to SCAN. */
+static void test_twr_static_skip_meets_every_naming_phase(void)
+{
+	static const uint32_t offsets[] = { 0u, 1u, 2u, 3u, 4u, 7u, 11u };
+
+	uwb_net_reset_tier_params();
+	for (uint32_t p = 0; p < UWB_NET_PERIOD_IDLE; p++) {
+		for (unsigned oi = 0; oi < sizeof(offsets) / sizeof(offsets[0]); oi++) {
+			struct uwb_net_ctx c;
+			to_ranging(&c, UWB_TIER_IDLE);
+			c.blink_mode = false;
+
+			uint32_t fc = offsets[oi] + 1u;
+			uint32_t last_named = 0u;
+			bool     have_named = false;
+			uint32_t worst_gap = 0u;
+
+			while (fc <= 800u) {
+				bool named = (fc % UWB_NET_PERIOD_IDLE) == p;
+				struct uwb_net_event b = ev_beacon(fc, named, 0);
+				uwb_net_handle(&c, &b);
+				CHECK(c.state == UWB_ST_RANGING);
+				if (named) {
+					if (have_named && fc > 200u &&
+					    fc - last_named > worst_gap) {
+						worst_gap = fc - last_named;
+					}
+					last_named = fc;
+					have_named = true;
+				}
+				fc += uwb_net_effective_skip(&c, UWB_TIER_IDLE);
+			}
+			CHECK(have_named);
+			CHECK(worst_gap <= UWB_NET_PERIOD_IDLE);
+		}
+	}
+}
+
 int main(void)
 {
     test_proto_ver_matches_frame_module();
@@ -1267,7 +1310,8 @@ int main(void)
     test_grant_seeds_the_gap_clock();
     test_gap_survives_frame_counter_wrap();
     test_discover_absent_from_map_keeps_seat();
-    test_twr_static_skip_capped_at_10();
+    test_twr_static_skip_capped();
+    test_twr_static_skip_meets_every_naming_phase();
     test_blink_static_skip_unchanged();
     test_twr_static_renews_before_lease_half();
     printf(g_fail ? "FAILED %d\n" : "OK\n", g_fail);

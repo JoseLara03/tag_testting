@@ -374,21 +374,24 @@ void     uwb_net_init(struct uwb_net_ctx *c, const uint8_t eui[8]);
 uint32_t uwb_net_handle(struct uwb_net_ctx *c, const struct uwb_net_event *ev);
 
 /* Ceiling on the STATIC (UWB_TIER_IDLE) listen_skip in a TWR cell, hardening
- * plan T6. In a TWR cell nothing but the beacon and the tag's own KEEPALIVE
- * hold the seat, and a still tag waking every 25 superframes (the IDLE tier
- * period) renews at lease/2 with only ~12 superframes of gateway lease left;
- * one missed wake and the seat is gone (bench 2026-12-18: RESCAN seat, AB 0 0,
- * `pwr fast on` as the workaround). With 10 the renewal fires with >= 28
- * superframes (two further wakes and then some) still on the clock, at the
- * cost of a tag that listens every ~2 s while still. Interim: plan 5 replaces
- * it with the real cadences. A BLINK cell is not touched (its period comes
- * from the gateway's CONFIG_SET, see uwb_dl_listen_skip()). */
-#define UWB_TWR_STATIC_SKIP_CAP  10u
+ * plan T6. A still tag waking every 25 superframes renewed its seat with little
+ * margin (bench 2026-12-18: RESCAN seat, AB 0 0, `pwr fast on` as the
+ * workaround). The gateway names a still tag every UWB_NET_PERIOD_IDLE (25)
+ * superframes at a fixed phase (ANCLA gw_core.c), so the cap MUST divide 25 (a
+ * cap of 10 wakes at N+10, N+20, N+30 and meets a naming only every 50, and any
+ * phase slip then means never): 5 = UWB_NET_PERIOD_SLOW, the tag listens every
+ * ~1 s while still. If a wake finds the naming overdue (>= 25 superframes since
+ * the last named one) uwb_net_effective_skip() returns 1 until named, which
+ * realigns the phase. Interim: plan 5 replaces it. A BLINK cell is not touched
+ * (its period comes from the gateway's CONFIG_SET, see uwb_dl_listen_skip()). */
+#define UWB_TWR_STATIC_SKIP_CAP  UWB_NET_PERIOD_SLOW
+_Static_assert(UWB_NET_PERIOD_IDLE % UWB_TWR_STATIC_SKIP_CAP == 0u,
+               "the static skip cap must divide the gateway's naming period");
 
 /* The listen_skip the runner uses for tier `t` in the cell `c` is in: the tier
  * table's value with UWB_LISTEN_SKIP_CAP applied (uwb_net_get_tier_params())
  * and, when the cell is TWR (!c->blink_mode) and t is UWB_TIER_IDLE, also
- * UWB_TWR_STATIC_SKIP_CAP. Pure.
+ * UWB_TWR_STATIC_SKIP_CAP (or 1 while a naming is overdue). Pure.
  *
  * Where the tag learns the cell mode: ctx.blink_mode is the tag's own
  * persisted `blink on|off` setting, refreshed from blink_cfg every superframe

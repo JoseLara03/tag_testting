@@ -95,9 +95,18 @@ uint16_t uwb_net_effective_skip(const struct uwb_net_ctx *c, uwb_tier_t t)
     struct uwb_tier_params tp;
 
     uwb_net_get_tier_params(t, &tp);   /* applies UWB_LISTEN_SKIP_CAP, never 0 */
-    if (c != NULL && !c->blink_mode && t == UWB_TIER_IDLE &&
-        tp.listen_skip > UWB_TWR_STATIC_SKIP_CAP) {
-        return UWB_TWR_STATIC_SKIP_CAP;
+    if (c != NULL && !c->blink_mode && t == UWB_TIER_IDLE) {
+        /* Naming overdue: the last superframe that named us is a whole naming
+         * period behind, so our wake phase no longer meets the gateway's.
+         * Listen every superframe until named again; that realigns the phase
+         * (a naming comes at least every UWB_NET_PERIOD_IDLE superframes). */
+        if ((uint32_t)(c->frame_counter - c->last_sched_fc) >=
+            UWB_NET_PERIOD_IDLE) {
+            return 1u;
+        }
+        if (tp.listen_skip > UWB_TWR_STATIC_SKIP_CAP) {
+            return UWB_TWR_STATIC_SKIP_CAP;
+        }
     }
     return tp.listen_skip;
 }
