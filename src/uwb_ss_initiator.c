@@ -361,51 +361,71 @@ int uwb_mpoll_exchange(uint16_t my_addr, const uint16_t *addr, uint8_t n,
     dwt_setrxtimeout(0);
     dwt_setpreambledetecttimeout(0);
     dwt_setrxaftertxdelay(rx_delay_uus);
-    dwt_setinterrupt(INT_RX_PHASE | DWT_INT_TXFRS_BIT_MASK, 0, DWT_ENABLE_INT_ONLY);
     dwt_writetxdata((uint16_t)plen, poll, 0);
     dwt_writetxfctrl((uint16_t)(plen + FCS_LEN), 0, 1);
 
-    k_sem_reset(&irq_sem);
+    /* POLLED, not interrupt-driven: the DW3000 line stays masked and this
+     * thread reads SYS_STATUS itself, the cal_run.c pattern. The first version
+     * captured each RESP7 inside the GPIO ISR, and SPI reads from the ISR time
+     * out (RTT, 2026-12-18: "spi_nrfx_spim: Timeout waiting for transfer
+     * complete" on every exchange): the timeout blocked the ISR through the
+     * next responses and left stale bytes in the ones it did read. */
+    port_DisableEXT_IRQ();
     mp_ncap    = 0;
-    mp_max     = n;
-    mp_my_addr = my_addr;
     mp_tx_done = false;
-    mp_window  = true;
 
     int ret;
 
     if (dwt_starttx(DWT_START_TX_IMMEDIATE | DWT_RESPONSE_EXPECTED) != DWT_SUCCESS) {
-        mp_window = false;
         ret = -EIO;
         goto restore;
     }
 
-    /* Same entry as wait_event(): enable the line, then service an edge that
-     * fired while it was masked. From here the ISR owns the radio until the
-     * window is closed below. */
-    port_EnableEXT_IRQ();
-    if (port_CheckEXT_IRQ()) {
-        process_deca_irq();
-    }
-
     int64_t t_end = k_uptime_get() + win_ms;
+    uint8_t k = 0;
 
-    while (mp_ncap < n) {
-        int64_t rem = t_end - k_uptime_get();
+    while (k < n && k_uptime_get() < t_end) {
+        uint32_t st = dwt_readsysstatuslo();
 
-        if (rem <= 0 || k_sem_take(&irq_sem, K_MSEC(rem)) != 0) {
-            break;
+        if (st & DWT_INT_TXFRS_BIT_MASK) {
+            mp_tx_done = true;
+            dwt_writesysstatuslo(DWT_INT_TXFRS_BIT_MASK);
+        }
+        if (st & DWT_INT_RXFCG_BIT_MASK) {
+            uint16_t flen = dwt_getframelength();   /* includes the FCS */
+            bool     good = flen >= (uint16_t)(TWR_RESP_LEN + FCS_LEN) &&
+                            flen <= (uint16_t)(MP_CAP_LEN + FCS_LEN);
+            struct mp_capture *c = &mp_cap[k];
+            uint8_t len = good ? (uint8_t)(flen - FCS_LEN) : 0u;
+
+            /* Timestamp, clock offset and data before the re-arm. */
+            if (good) {
+                c->rx_ts_lo32 = dwt_readrxtimestamplo32();
+                c->clk_off    = (int32_t)dwt_readclockoffset();
+                memset(c->data, 0xA5, sizeof(c->data));
+                dwt_readrxdata(c->data, len, 0);
+            }
+            dwt_writesysstatuslo(SYS_STATUS_ALL_RX_GOOD);
+            (void)dwt_rxenable(DWT_START_RX_IMMEDIATE);
+            /* Byte compares only: type 0xF4 at [9], dest (LE) at [5..6]. A
+             * foreign frame must not use up a capture slot. */
+            if (good && c->data[9] == TWR_FRAME_TYPE_RESP &&
+                c->data[5] == (uint8_t)(my_addr & 0xFFu) &&
+                c->data[6] == (uint8_t)(my_addr >> 8)) {
+                c->len = len;
+                k++;
+            }
+        } else if (st & (SYS_STATUS_ALL_RX_ERR | SYS_STATUS_ALL_RX_TO)) {
+            dwt_writesysstatuslo(SYS_STATUS_ALL_RX_ERR | SYS_STATUS_ALL_RX_TO);
+            (void)dwt_rxenable(DWT_START_RX_IMMEDIATE);
         }
     }
-
-    /* Close the window: mask the line first (no ISR can run after this on a
-     * single core), then stop the radio, then let the thread read the
-     * captures. The compiler barrier keeps those reads after the mask. */
-    port_DisableEXT_IRQ();
-    mp_window = false;
+    mp_ncap = k;
     dwt_forcetrxoff();
+    if (dwt_readsysstatuslo() & DWT_INT_TXFRS_BIT_MASK) {
+        mp_tx_done = true;
+    }
     dwt_writesysstatuslo(MPOLL_CLEAR_MASK);
-    __asm__ volatile("" ::: "memory");
 
     if (!mp_tx_done) {
         ret = -EIO;
