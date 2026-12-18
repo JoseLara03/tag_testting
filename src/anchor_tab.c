@@ -65,7 +65,7 @@ void anchor_tab_round_end(struct anchor_tab *t)
 	for (int i = 0; i < ANCHOR_TAB_MAX; i++) {
 		struct anchor_tab_entry *s = &t->e[i];
 
-		if (s->valid && !s->seen && ++s->miss >= ANCHOR_TAB_EVICT_MISSES) {
+		if (s->valid && !s->seen && ++s->miss >= ANCHOR_TAB_EVICT_ROUNDS) {
 			s->valid = false;
 		}
 	}

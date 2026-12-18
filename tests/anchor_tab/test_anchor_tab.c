@@ -57,7 +57,7 @@ static void test_evict(void)
 	anchor_tab_init(&t);
 	hear(&t, 1, -700);
 	hear(&t, 2, -800);
-	for (int i = 0; i < ANCHOR_TAB_EVICT_MISSES; i++) {
+	for (int i = 0; i < ANCHOR_TAB_EVICT_ROUNDS; i++) {
 		anchor_tab_round_begin(&t);
 		hear(&t, 2, -800);
 		anchor_tab_round_end(&t);
@@ -142,6 +142,62 @@ static void test_spread_all_collinear_kept(void)
 	CHECK(out[0] == 1 && out[1] == 2 && out[2] == 3 && out[3] == 4);
 }
 
+/* The planner (ANCLA abcn_plan.py / abcn_sched.h) gives common anchors a phase
+ * 0..ABCN_PHASES-1 and they transmit only in the superframes whose counter is
+ * congruent to it: an anchor is silent ABCN_PHASES-1 of every ABCN_PHASES
+ * discovery rounds BY DESIGN. */
+static void test_phased_anchor_not_evicted(void)
+{
+	struct anchor_tab t;
+	uint16_t out[MPOLL_MAX];
+
+	anchor_tab_init(&t);
+	for (int round = 0; round < 40; round++) {
+		anchor_tab_round_begin(&t);
+		if (round % ANCHOR_TAB_ABCN_PHASES == 1) {   /* phase 1 of 4 */
+			hear(&t, 7, -700);
+		}
+		anchor_tab_round_end(&t);
+		CHECK(round < 1 || anchor_tab_select(&t, out) == 1);
+	}
+}
+
+static void test_silent_anchor_evicted(void)
+{
+	struct anchor_tab t;
+	uint16_t out[MPOLL_MAX];
+
+	CHECK(ANCHOR_TAB_EVICT_ROUNDS == 2 * ANCHOR_TAB_ABCN_PHASES);
+	anchor_tab_init(&t);
+	hear(&t, 1, -700);
+	for (int r = 1; r <= ANCHOR_TAB_EVICT_ROUNDS; r++) {
+		anchor_tab_round_begin(&t);
+		anchor_tab_round_end(&t);
+		/* Still there until the 8th silent round, gone on it. */
+		CHECK((anchor_tab_select(&t, out) == 1) == (r < ANCHOR_TAB_EVICT_ROUNDS));
+	}
+	CHECK(anchor_tab_select(&t, out) == 0);
+}
+
+static void test_four_phased_anchors_all_present(void)
+{
+	struct anchor_tab t;
+	uint16_t out[MPOLL_MAX];
+
+	anchor_tab_init(&t);
+	for (int round = 0; round < 8; round++) {
+		anchor_tab_round_begin(&t);
+		/* One anchor per round: phases 0..3, spread out so the 4-set passes the
+		 * spread rule (corners of a 4 m square). */
+		int ph = round % ANCHOR_TAB_ABCN_PHASES;
+		int32_t x = (ph & 1) ? 4000 : 0, y = (ph & 2) ? 4000 : 0;
+
+		anchor_tab_heard(&t, (uint16_t)(1 + ph), 1, x, y, 0, (int16_t)(-700 - 10 * ph));
+		anchor_tab_round_end(&t);
+	}
+	CHECK(anchor_tab_select(&t, out) == 4);
+}
+
 int main(void)
 {
 
@@ -150,6 +206,9 @@ int main(void)
 	test_unknown_level();
 	test_evict();
 	test_full_replace();
+	test_phased_anchor_not_evicted();
+	test_silent_anchor_evicted();
+	test_four_phased_anchors_all_present();
 	test_pos();
 	test_reporter_lowest_hop();
 	test_spread_replaces_weakest();

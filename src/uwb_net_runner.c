@@ -183,8 +183,8 @@ static volatile uint32_t last_tx_cyc;
  * both run on the runner thread only, so no lock. It replaces the old anchor
  * pool (EMA of CIR power + quality): the level is now this tag's own RX level
  * of each ABCN, see anchor_tab.c. An anchor is evicted after
- * ANCHOR_TAB_EVICT_MISSES consecutive discovery rounds without hearing it
- * (the value the old pool used). */
+ * ANCHOR_TAB_EVICT_ROUNDS (2 x ABCN_PHASES) consecutive discovery rounds
+ * without hearing it: a phased anchor is silent by design in between. */
 static struct anchor_tab atab;
 /* The minimum that makes a round "enough" is UWB_NET_MIN_ANCHORS (uwb_net.h),
  * the same symbol the FSM compares n_anchors against. A private copy here is

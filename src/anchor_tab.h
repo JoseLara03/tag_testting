@@ -8,8 +8,19 @@
 
 #define ANCHOR_TAB_MAX           8
 #define ANCHOR_TAB_LEVEL_UNKNOWN INT16_MIN
-/* Same value as ANCHOR_POOL_EVICT_MISSES in uwb_net_runner.c. */
-#define ANCHOR_TAB_EVICT_MISSES  2
+/* Copy of ANCLA's ABCN_PHASES (src/abcn_sched.h, also the planner's phase
+ * count in edge/tdoa_server/abcn_plan.py), the same way T_ABCN_MS copies the
+ * region length: an assigned anchor transmits its ABCN only in the superframes
+ * whose counter is congruent to its phase, i.e. it is silent ABCN_PHASES-1 of
+ * every ABCN_PHASES discovery rounds BY DESIGN (spec section 5.2). Keep the
+ * two equal. */
+#define ANCHOR_TAB_ABCN_PHASES   4
+/* Consecutive discovery rounds without hearing an anchor before it leaves the
+ * table: two full phase cycles, so a phased anchor that misses one of its own
+ * turns (a lost frame) is still kept. It was 2 (the old pool's value), which
+ * evicted every anchor with phase != "all" on the second silent round and left
+ * the table flapping (bench 2026-12-18, hardening plan item 2). */
+#define ANCHOR_TAB_EVICT_ROUNDS  (2 * ANCHOR_TAB_ABCN_PHASES)
 /* Same criterion as POS_MIN_SPREAD_M2 in pos_solver.c: smallest twice-triangle
  * area (m^2, x/y) the chosen set may have before a weaker member is swapped. */
 #define ANCHOR_TAB_SPREAD_MIN_M2 0.5f
