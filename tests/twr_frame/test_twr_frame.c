@@ -480,8 +480,133 @@ static void test_rec_info_roundtrip(void)
 	CHECK(twr_rec_info_put(NULL, 1, &p) == -EINVAL);
 }
 
+static void fill(uint8_t *f, uint8_t n, uint8_t seed)
+{
+	for (uint8_t i = 0; i < n; i++) { f[i] = (uint8_t)(seed + i * 7); }
+}
+
+static void test_rec_raw_roundtrip(void)
+{
+	uint8_t f20[20], f34[34], rec[80];
+	fill(f20, 20, 3); fill(f34, 34, 9);
+	const uint16_t t1[1] = { 0x0102 }, t3[3] = { 0x0A0B, 0x0C0D, 0x0E0F };
+	int16_t lvl; uint16_t tr[TWR_REC_RAW_MAX_TRAIL]; uint8_t tn, fl; const uint8_t *fr;
+
+	CHECK(twr_rec_raw_put(rec, sizeof rec, -655, t1, 1, f20, 20) == 3 + 2 + 20);
+	CHECK(rec[0] == 0x71 && rec[1] == 0xFD && rec[2] == 1 && rec[3] == 0x02 && rec[4] == 0x01);
+	CHECK(twr_rec_raw_get(rec, 25, &lvl, tr, &tn, &fr, &fl) == 0);
+	CHECK(lvl == -655 && tn == 1 && tr[0] == 0x0102 && fl == 20 && fr == rec + 5 && memcmp(fr, f20, 20) == 0);
+
+	CHECK(twr_rec_raw_put(rec, sizeof rec, TWR_REC_LVL_NONE, t3, 3, f34, 34) == 3 + 6 + 34);
+	CHECK(rec[0] == 0x00 && rec[1] == 0x80);
+	CHECK(twr_rec_raw_get(rec, 43, &lvl, tr, &tn, &fr, &fl) == 0);
+	CHECK(lvl == TWR_REC_LVL_NONE && tn == 3 && tr[0] == 0x0A0B && tr[1] == 0x0C0D && tr[2] == 0x0E0F);
+	CHECK(fl == 34 && memcmp(fr, f34, 34) == 0);
+
+	CHECK(twr_rec_raw_put(rec, 42, 0, t3, 3, f34, 34) == -EMSGSIZE);
+	CHECK(twr_rec_raw_put(rec, sizeof rec, 0, t3, 0, f34, 34) == -EINVAL);
+	CHECK(twr_rec_raw_put(rec, sizeof rec, 0, t3, 4, f34, 34) == -EINVAL);
+	CHECK(twr_rec_raw_put(NULL, sizeof rec, 0, t3, 3, f34, 34) == -EINVAL);
+	uint8_t big[300], bigrec[400];
+	memset(big, 1, sizeof big);
+	CHECK(twr_rec_raw_put(bigrec, sizeof bigrec, 0, t1, 1, big, 251) == -EMSGSIZE);
+}
+
+static void test_rec_raw_bad(void)
+{
+	uint8_t rec[16] = { 0x11, 0x22, 1, 0xAA, 0xBB, 0xCC, 0xDD, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+	int16_t lvl = 123; uint16_t tr[3] = { 7, 8, 9 }; uint8_t tn = 5, fl = 6; const uint8_t *fr = rec;
+	CHECK(twr_rec_raw_get(rec, 3, &lvl, tr, &tn, &fr, &fl) == -EBADMSG);     /* plen < 4 */
+	rec[2] = 0;
+	CHECK(twr_rec_raw_get(rec, 8, &lvl, tr, &tn, &fr, &fl) == -EBADMSG);     /* trail_n 0 */
+	rec[2] = 4;
+	CHECK(twr_rec_raw_get(rec, 16, &lvl, tr, &tn, &fr, &fl) == -EBADMSG);    /* trail_n 4 */
+	rec[2] = 3;
+	CHECK(twr_rec_raw_get(rec, 9, &lvl, tr, &tn, &fr, &fl) == -EBADMSG);     /* trail to the end */
+	CHECK(twr_rec_raw_get(rec, 8, &lvl, tr, &tn, &fr, &fl) == -EBADMSG);     /* trail past the end */
+	rec[2] = 1;
+	CHECK(twr_rec_raw_get(rec, 5, &lvl, tr, &tn, &fr, &fl) == -EBADMSG);     /* empty frame */
+	CHECK(lvl == 123 && tr[0] == 7 && tr[1] == 8 && tr[2] == 9 && tn == 5 && fl == 6 && fr == rec);
+	CHECK(twr_rec_raw_get(rec, 6, &lvl, tr, &tn, &fr, &fl) == 0 && fl == 1);
+}
+
+static void test_push_hop(void)
+{
+	uint8_t f[20], rec[64], plen;
+	fill(f, 20, 5);
+	const uint16_t a[1] = { 0xAAAA };
+	int n = twr_rec_raw_put(rec, sizeof rec, 42, a, 1, f, 20);
+	CHECK(n == 25); plen = (uint8_t)n;
+	CHECK(twr_rec_raw_push_hop(rec, &plen, sizeof rec, 0xBBBB) == 0);
+	CHECK(plen == 27);
+	int16_t lvl; uint16_t tr[3]; uint8_t tn, fl; const uint8_t *fr;
+	CHECK(twr_rec_raw_get(rec, plen, &lvl, tr, &tn, &fr, &fl) == 0);
+	CHECK(lvl == 42 && tn == 2 && tr[0] == 0xAAAA && tr[1] == 0xBBBB && fl == 20 && memcmp(fr, f, 20) == 0);
+	CHECK(twr_rec_raw_push_hop(rec, &plen, sizeof rec, 0xCCCC) == 0 && plen == 29);
+	uint8_t copy[64]; memcpy(copy, rec, plen);
+	CHECK(twr_rec_raw_push_hop(rec, &plen, sizeof rec, 0xDDDD) == -ENOSPC);
+	CHECK(plen == 29 && memcmp(copy, rec, 29) == 0);
+
+	plen = (uint8_t)twr_rec_raw_put(rec, sizeof rec, 0, a, 1, f, 20);
+	CHECK(twr_rec_raw_push_hop(rec, &plen, 26, 1) == -EMSGSIZE && plen == 25);
+	CHECK(twr_rec_raw_push_hop(rec, &plen, 27, 1) == 0 && plen == 27);
+	uint8_t bad = 3;
+	CHECK(twr_rec_raw_push_hop(rec, &bad, sizeof rec, 1) == -EBADMSG && bad == 3);
+}
+
+static void test_trail_to_path(void)
+{
+	const uint16_t trail[3] = { 0x000C, 0x000B, 0x000A };   /* origin C, hop 3 */
+	uint16_t path[TWR_HOP_MAX] = { 9, 9, 9 };
+	twr_trail_to_path(trail, 3, path);
+	CHECK(path[0] == 0x0A && path[1] == 0x0B && path[2] == 0x0C);
+	struct twr_dl_elem e; memset(&e, 0, sizeof e);
+	e.type = TWR_DL_GRANT; e.dest = 0x77; e.path_n = 3;
+	memcpy(e.path, path, sizeof path);
+	CHECK(twr_dl_for_relay(&e, 1, 0x0A) && !twr_dl_for_relay(&e, 1, 0x0B) && !twr_dl_for_relay(&e, 1, 0x0C));
+	CHECK(twr_dl_for_relay(&e, 2, 0x0B) && !twr_dl_for_relay(&e, 2, 0x0A));
+	CHECK(twr_dl_for_relay(&e, 3, 0x0C) && !twr_dl_for_relay(&e, 3, 0x0B));
+	twr_trail_to_path(trail, 1, path);
+	CHECK(path[0] == 0x0C && path[1] == 0 && path[2] == 0);
+}
+
+static void test_agg_roundtrip_raw(void)
+{
+	uint8_t b[200], pos[TWR_REC_POS_LEN], j[64], k[64], f1[20], f2[15];
+	struct twr_pos p = pos_sample();
+	fill(f1, 20, 1); fill(f2, 15, 50);
+	const uint16_t t2[2] = { 0x0011, 0x0022 }, t1[1] = { 0x0033 };
+	CHECK(twr_rec_pos_put(pos, 0xABCD, &p) == TWR_REC_POS_LEN);
+	int jn = twr_rec_raw_put(j, sizeof j, -700, t2, 2, f1, 20);
+	int kn = twr_rec_raw_put(k, sizeof k, TWR_REC_LVL_NONE, t1, 1, f2, 15);
+	CHECK(jn == 27 && kn == 20);
+	size_t len = (size_t)twr_agg_begin(b, sizeof b, 3, 1, 1, 0);
+	CHECK(twr_agg_add(b, sizeof b, &len, TWR_REC_POS, pos, TWR_REC_POS_LEN) == 0);
+	CHECK(twr_agg_add(b, sizeof b, &len, TWR_REC_JOIN, j, (uint8_t)jn) == 0);
+	CHECK(twr_agg_add(b, sizeof b, &len, TWR_REC_KA, k, (uint8_t)kn) == 0);
+
+	uint16_t s, d; uint8_t hop, zone, n;
+	CHECK(twr_agg_parse_hdr(b, len, &s, &d, &hop, &zone, &n) == 0 && n == 3);
+	size_t off = TWR_AGG_HDR_LEN; uint8_t type, plen; const uint8_t *pl;
+	CHECK(twr_agg_next(b, len, &off, &type, &pl, &plen) == 1 && type == TWR_REC_POS);
+	CHECK(twr_agg_next(b, len, &off, &type, &pl, &plen) == 1 && type == TWR_REC_JOIN && plen == jn);
+	CHECK(memcmp(pl, j, (size_t)jn) == 0);
+	int16_t lvl; uint16_t tr[3]; uint8_t tn, fl; const uint8_t *fr;
+	CHECK(twr_rec_raw_get(pl, plen, &lvl, tr, &tn, &fr, &fl) == 0);
+	CHECK(lvl == -700 && tn == 2 && tr[0] == 0x11 && tr[1] == 0x22 && fl == 20 && memcmp(fr, f1, 20) == 0);
+	CHECK(twr_agg_next(b, len, &off, &type, &pl, &plen) == 1 && type == TWR_REC_KA && plen == kn);
+	CHECK(twr_rec_raw_get(pl, plen, &lvl, tr, &tn, &fr, &fl) == 0);
+	CHECK(lvl == TWR_REC_LVL_NONE && tn == 1 && tr[0] == 0x33 && fl == 15 && memcmp(fr, f2, 15) == 0);
+	CHECK(twr_agg_next(b, len, &off, &type, &pl, &plen) == 0 && off == len);
+}
+
 int main(void)
 {
+	test_rec_raw_roundtrip();
+	test_rec_raw_bad();
+	test_push_hop();
+	test_trail_to_path();
+	test_agg_roundtrip_raw();
 	test_abcn_golden();
 	test_abcn_roundtrip_with_dl();
 	test_abcn_rejects();

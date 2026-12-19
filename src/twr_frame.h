@@ -184,4 +184,25 @@ int  twr_rec_pos_get(const uint8_t *p, uint8_t plen, uint16_t *tag, struct twr_p
 int  twr_rec_info_put(uint8_t out[TWR_REC_INFO_LEN], uint16_t tag, const struct twr_pos *p);
 int  twr_rec_info_get(const uint8_t *p, uint8_t plen, uint16_t *tag, struct twr_pos *out);
 
+/* JOIN/KA/ALERT uplink record payload (types TWR_REC_JOIN, TWR_REC_KA, TWR_REC_ALERT):
+ * lvl_x10(int16 LE, TWR_REC_LVL_NONE = no reading) trail_n(1, 1..3) trail[trail_n](u16 LE,
+ * the anchor that heard the tag first) tag frame without FCS, verbatim.
+ * put: bytes written; -EINVAL (null, trail_n 0 or > 3, empty frame); -EMSGSIZE (> cap or > 255).
+ * get: 0 or -EBADMSG (plen < 4, trail_n 0 or > 3, trail past plen, empty frame); -EINVAL on a
+ * null output; outputs only on success; *frame points into p. push_hop: appends my_addr to the
+ * trail (the frame shifts): 0; -EINVAL (null), -EBADMSG (malformed), -ENOSPC (trail already 3),
+ * -EMSGSIZE (> cap or > 255); *plen changes only on success. */
+#define TWR_REC_RAW_MAX_TRAIL 3
+#define TWR_REC_LVL_NONE      ((int16_t)0x8000)
+int  twr_rec_raw_put(uint8_t *out, size_t cap, int16_t lvl_x10, const uint16_t *trail, uint8_t trail_n,
+		     const uint8_t *frame, uint8_t flen);
+int  twr_rec_raw_get(const uint8_t *p, uint8_t plen, int16_t *lvl_x10, uint16_t trail[TWR_REC_RAW_MAX_TRAIL],
+		     uint8_t *trail_n, const uint8_t **frame, uint8_t *flen);
+int  twr_rec_raw_push_hop(uint8_t *p, uint8_t *plen, size_t cap, uint16_t my_addr);
+/* Reverse a trail (origin first) into a downlink path (hop-1 relay first); path_n = trail_n.
+ * Entries of path past trail_n are zeroed. */
+void twr_trail_to_path(const uint16_t *trail, uint8_t trail_n, uint16_t path[TWR_HOP_MAX]);
+/* The GDL downlink frame is an ABCN with hop 0 (no new frame type). */
+#define TWR_DL_CONFIG_ACT_NONE 0
+
 #endif /* TWR_FRAME_H */

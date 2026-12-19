@@ -540,3 +540,93 @@ int twr_rec_info_get(const uint8_t *p, uint8_t plen, uint16_t *tag, struct twr_p
 	out->static_p = st;
 	return 0;
 }
+
+/* ---- JOIN/KA/ALERT records with relay trail ------------------------------ */
+
+int twr_rec_raw_put(uint8_t *out, size_t cap, int16_t lvl_x10, const uint16_t *trail, uint8_t trail_n,
+		    const uint8_t *frame, uint8_t flen)
+{
+	if (!out || !trail || !frame || trail_n == 0 || trail_n > TWR_REC_RAW_MAX_TRAIL || flen == 0) {
+		return -EINVAL;
+	}
+	size_t total = 3u + 2u * trail_n + flen;
+	if (total > cap || total > 255) {
+		return -EMSGSIZE;
+	}
+	out[0] = (uint8_t)((uint16_t)lvl_x10 & 0xFF);
+	out[1] = (uint8_t)(((uint16_t)lvl_x10 >> 8) & 0xFF);
+	out[2] = trail_n;
+	for (uint8_t i = 0; i < trail_n; i++) {
+		out[3 + 2 * i] = (uint8_t)(trail[i] & 0xFF);
+		out[4 + 2 * i] = (uint8_t)(trail[i] >> 8);
+	}
+	memcpy(out + 3 + 2 * trail_n, frame, flen);
+	return (int)total;
+}
+
+int twr_rec_raw_get(const uint8_t *p, uint8_t plen, int16_t *lvl_x10, uint16_t trail[TWR_REC_RAW_MAX_TRAIL],
+		    uint8_t *trail_n, const uint8_t **frame, uint8_t *flen)
+{
+	if (!p || plen < 4) {
+		return -EBADMSG;
+	}
+	uint8_t n = p[2];
+	if (n == 0 || n > TWR_REC_RAW_MAX_TRAIL) {
+		return -EBADMSG;
+	}
+	size_t hdr = 3u + 2u * n;
+	if (hdr >= plen) {                 /* trail past the end, or an empty frame */
+		return -EBADMSG;
+	}
+	if (!lvl_x10 || !trail || !trail_n || !frame || !flen) {
+		return -EINVAL;
+	}
+	*lvl_x10 = (int16_t)(uint16_t)(p[0] | (p[1] << 8));
+	for (uint8_t i = 0; i < n; i++) {
+		trail[i] = (uint16_t)(p[3 + 2 * i] | (p[4 + 2 * i] << 8));
+	}
+	*trail_n = n;
+	*frame = p + hdr;
+	*flen = (uint8_t)(plen - hdr);
+	return 0;
+}
+
+int twr_rec_raw_push_hop(uint8_t *p, uint8_t *plen, size_t cap, uint16_t my_addr)
+{
+	if (!p || !plen) {
+		return -EINVAL;
+	}
+	if (*plen < 4) {
+		return -EBADMSG;
+	}
+	uint8_t n = p[2];
+	if (n == 0 || n > TWR_REC_RAW_MAX_TRAIL || 3u + 2u * n >= *plen) {
+		return -EBADMSG;
+	}
+	if (n == TWR_REC_RAW_MAX_TRAIL) {
+		return -ENOSPC;
+	}
+	if ((size_t)*plen + 2 > cap || (size_t)*plen + 2 > 255) {
+		return -EMSGSIZE;
+	}
+	size_t at = 3u + 2u * n;
+	memmove(p + at + 2, p + at, (size_t)*plen - at);
+	p[at] = (uint8_t)(my_addr & 0xFF);
+	p[at + 1] = (uint8_t)(my_addr >> 8);
+	p[2] = (uint8_t)(n + 1);
+	*plen = (uint8_t)(*plen + 2);
+	return 0;
+}
+
+void twr_trail_to_path(const uint16_t *trail, uint8_t trail_n, uint16_t path[TWR_HOP_MAX])
+{
+	if (!trail || !path) {
+		return;
+	}
+	if (trail_n > TWR_HOP_MAX) {
+		trail_n = TWR_HOP_MAX;
+	}
+	for (uint8_t i = 0; i < TWR_HOP_MAX; i++) {
+		path[i] = (i < trail_n) ? trail[trail_n - 1 - i] : 0;
+	}
+}
