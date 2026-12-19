@@ -122,6 +122,17 @@ Bench list `ANCLA_ESP32S3/docs/twr-hardening-bench.md`, section "Resultados de b
   of the time, it answers no multi-poll at any index, yet the tag hears its ABCN at -96.7 dB. `anchor_tab_select()` can
   still pick it as index 0 (selection is by ABCN level; nothing penalises an anchor that never answers) -- open item.
 
+## 2026-12-19: tag antenna delay calibrated against an ANCLA anchor (`58983d7`)
+
+The tag's stored `CAL 16141/16141` (PLEN_1024 era) added **+1.1 m to every range** at this PHY. No reference responder, and ANCLA
+anchors drop the 10-byte non-addressed WAVE poll, so the cal image gained `cal <mm> <id>` (addressed poll, ANCLA reply offsets),
+`cal probe <id> <total>` (one fresh-claim exchange at a forced total delay, prints the distance) and `cal set <total>` (store a
+chosen total). **Use the probe sweep + `cal set`, not `cal <mm>`:** `cal 800 3` read +1140 mm on pass 1 and ~76 m from pass 2 on
+(the old unexplained "~70 m" failure, reproduced twice), while the probe sweep was linear (-2.332 mm/unit, rms 30 mm). Result:
+**32785 (16392/16393)**, ~+20 mm at 800 mm from 6474; at P2 the per-anchor bias went from +1000..+1200 to -131..+161 mm (mean
+-18). A plain `cal probe <id>` applies the stored delay only when it releases the radio, so its FIRST reading after `cal set`
+still uses the old value. Details: ANCLA `docs/twr-hardening-bench.md`, "Resultados de banco, 2026-12-19".
+
 ## 2026-12-18: first TWR bench run (branch `feat/twr-product`, `73b2c88`)
 
 The 1-hop TWR chain works on hardware: passive ABCN discovery -> multi-poll -> `pos_solve()` -> POS7 -> the gateway
