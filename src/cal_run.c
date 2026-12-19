@@ -129,22 +129,32 @@ static uint32_t cal_run_wait_any_sysstatus_lo(uint32_t mask, uint32_t timeout_ms
     }
 }
 
-/* One polled SS-TWR exchange using the non-addressed calibration WAVE frame
- * (see uwb_wave_frame.h) -- wire-compatible with a stock Qorvo
- * ss_twr_responder. Writes the measured distance in millimetres to *out_mm
+/* One polled SS-TWR exchange. anchor_id 0: the non-addressed calibration
+ * WAVE frame (see uwb_wave_frame.h), wire-compatible with a stock Qorvo
+ * ss_twr_responder. anchor_id 1..255: the addressed 11-byte WAVE poll an
+ * ANCLA anchor answers (id = low byte of its short address; its reply carries
+ * the id at [10] and both timestamps one byte later). An ANCLA reply includes
+ * that anchor's own antenna-delay error, so a calibration against it pins
+ * tag + anchor, not the tag alone (bench 2026-12-19: no reference responder). Writes the measured distance in millimetres to *out_mm
  * and returns true on a valid response. Returns false on timeout, RX error,
  * an oversized/undersized frame, or a header mismatch. Caller must already
  * hold the radio with interrupts disabled for the DW3000 (see
  * cal_run_claim_radio() in Task 4) -- this function never touches
  * interrupt state itself. */
-static bool cal_range_poll(int32_t *out_mm)
+static bool cal_range_poll(uint8_t anchor_id, int32_t *out_mm)
 {
-    uint8_t poll[]     = UWB_WAVE_POLL_INIT;
+    uint8_t poll[]     = UWB_WAVE_POS_POLL_INIT;   /* 11 B; the stock poll is its first 10 */
     uint8_t resp_ref[] = UWB_WAVE_RESP_INIT;
+    uint16_t poll_len  = anchor_id ? (uint16_t)sizeof(poll) : (uint16_t)ALL_MSG_COMMON_LEN;
+    unsigned ts_poll_idx = anchor_id ? UWB_WAVE_POS_POLL_RX_TS_IDX : UWB_WAVE_RESP_POLL_RX_TS_IDX;
+    unsigned ts_resp_idx = anchor_id ? UWB_WAVE_POS_RESP_TX_TS_IDX : UWB_WAVE_RESP_RESP_TX_TS_IDX;
 
+    BUILD_ASSERT(sizeof((uint8_t[])UWB_WAVE_POS_POLL_INIT) == ALL_MSG_COMMON_LEN + 1,
+                 "addressed poll = stock poll + id byte");
     poll[ALL_MSG_SN_IDX] = cal_run_frame_seq_nb;
-    dwt_writetxdata(sizeof(poll), poll, 0);
-    dwt_writetxfctrl(sizeof(poll) + FCS_LEN, 0, 1);
+    poll[UWB_WAVE_POS_ANCHOR_ID_IDX] = anchor_id;
+    dwt_writetxdata(poll_len, poll, 0);
+    dwt_writetxfctrl(poll_len + FCS_LEN, 0, 1);
     cal_run_frame_seq_nb++;
 
     if (dwt_starttx(DWT_START_TX_IMMEDIATE | DWT_RESPONSE_EXPECTED) != DWT_SUCCESS) {
@@ -190,13 +200,18 @@ static bool cal_range_poll(int32_t *out_mm)
     if (memcmp(cal_run_rx_buf, resp_ref, ALL_MSG_COMMON_LEN) != 0) {
         return false;
     }
+    if (anchor_id != 0 &&
+        (flen < UWB_WAVE_POS_RESP_TX_TS_IDX + 4 + FCS_LEN ||
+         cal_run_rx_buf[UWB_WAVE_POS_ANCHOR_ID_IDX] != anchor_id)) {
+        return false;   /* another anchor's reply, or too short to hold both stamps */
+    }
 
     uint32_t poll_tx_ts = dwt_readtxtimestamplo32();
     uint32_t resp_rx_ts = dwt_readrxtimestamplo32();
     double   clock_offset_ratio =
         ((double)dwt_readclockoffset()) / (uint32_t)(1 << 26);
-    uint32_t poll_rx_ts = cal_run_get_ts_4b(&cal_run_rx_buf[UWB_WAVE_RESP_POLL_RX_TS_IDX]);
-    uint32_t resp_tx_ts = cal_run_get_ts_4b(&cal_run_rx_buf[UWB_WAVE_RESP_RESP_TX_TS_IDX]);
+    uint32_t poll_rx_ts = cal_run_get_ts_4b(&cal_run_rx_buf[ts_poll_idx]);
+    uint32_t resp_tx_ts = cal_run_get_ts_4b(&cal_run_rx_buf[ts_resp_idx]);
 
     int32_t rtd_init = (int32_t)(resp_rx_ts - poll_tx_ts);
     int32_t rtd_resp = (int32_t)(resp_tx_ts - poll_rx_ts);
@@ -328,7 +343,7 @@ BUILD_ASSERT(CAL_SAMPLES_PER_ITER <= CAL_MAX_SAMPLES,
  * read back correct, physically consistent distances at every delay tested
  * on hardware. Never re-applying delay within a claim at all sidesteps
  * whichever part of that difference the true cause turns out to be. */
-static void cal_run_execute(uint32_t ref_mm)
+static void cal_run_execute(uint32_t ref_mm, uint8_t anchor_id)
 {
     static int32_t samples[CAL_MAX_SAMPLES];
 
@@ -346,7 +361,7 @@ static void cal_run_execute(uint32_t ref_mm)
         }
         int32_t mm;
 
-        if (cal_range_poll(&mm) && got < CAL_MAX_SAMPLES) {
+        if (cal_range_poll(anchor_id, &mm) && got < CAL_MAX_SAMPLES) {
             samples[got++] = mm;
         }
         k_sleep(K_MSEC(5));
@@ -405,14 +420,14 @@ static void cal_run_execute(uint32_t ref_mm)
  * enqueueing. */
 static volatile bool cal_run_busy;
 
-static void cal_run_run(uint32_t ref_mm)
+static void cal_run_run(uint32_t ref_mm, uint8_t anchor_id)
 {
     if (!cal_run_claim_radio()) {
         cal_run_verdict("CAL FAIL busy\n");
         return;
     }
 
-    cal_run_execute(ref_mm);
+    cal_run_execute(ref_mm, anchor_id);
 
     cal_run_release_radio();
 }
@@ -421,6 +436,7 @@ static void cal_run_run(uint32_t ref_mm)
 
 struct cal_run_req {
     uint32_t ref_mm;
+    uint8_t  anchor_id;   /* 0 = stock Qorvo responder, else ANCLA wire id */
 };
 
 K_MSGQ_DEFINE(cal_run_q, sizeof(struct cal_run_req), 1, 4);
@@ -442,25 +458,9 @@ static void cal_run_fn(void *p1, void *p2, void *p3)
     while (1) {
         k_msgq_get(&cal_run_q, &req, K_FOREVER);
         cal_run_busy = true;
-        cal_run_run(req.ref_mm);
+        cal_run_run(req.ref_mm, req.anchor_id);
         cal_run_busy = false;
     }
-}
-
-/* Minimal unsigned-decimal parser, mirroring cal_diag.c's parse_u32(). */
-static bool cal_run_parse_u32(const char *s, uint32_t *out)
-{
-    if (*s < '0' || *s > '9') {
-        return false;
-    }
-    uint32_t v = 0;
-
-    while (*s >= '0' && *s <= '9') {
-        v = v * 10u + (uint32_t)(*s - '0');
-        s++;
-    }
-    *out = v;
-    return true;
 }
 
 void cal_run_on_rx(const uint8_t *data, uint16_t len)
@@ -490,11 +490,45 @@ void cal_run_on_rx(const uint8_t *data, uint16_t len)
         ble_log_send(msg);
         return;
     }
+    /* `cal set <total>`: store a combined antenna delay chosen by hand, found
+     * with `cal probe <id> <total>` (one fresh-claim exchange per value, which
+     * reads correctly). Bench 2026-12-19: `cal <mm>` read ~76 m from its second
+     * pass on (the unexplained "~70 m" failure of the old engine), while the
+     * probe was linear at every delay; this stores the probe's answer. */
+    if (strncmp(buf, "cal set ", 8) == 0) {
+        uint32_t total;
+        uint8_t  id;
+
+        if (!cal_run_parse_cmd(buf + 8, &total, &id) || id != 0 ||
+            total < 5u || total > CAL_MAX_TOTAL_DLY) {
+            ble_log_send("CAL ERR set <total>\n");
+            return;
+        }
+        if (cal_run_busy) {
+            ble_log_send("CAL FAIL busy\n");
+            return;
+        }
+        uint16_t tx, rx;
+        char msg[24];   /* "CAL set 16392/16393\n" is 20 B, the NUS limit */
+
+        cal_split_dly((uint16_t)total, &tx, &rx);
+        cal_run_provisional_valid = false;
+        cal_run_provisional_pass  = 0;
+        if (cal_store(tx, rx, 0u, 0u) != 0) {
+            ble_log_send("CAL FAIL nvs\n");
+            return;
+        }
+        (void)snprintf(msg, sizeof(msg), "CAL set %u/%u\n", tx, rx);
+        cal_set_last_result(msg);
+        ble_log_send(msg);
+        return;
+    }
     if (strncmp(buf, "cal ", 4) == 0) {
         uint32_t mm;
+        uint8_t  id;
 
-        if (cal_run_parse_u32(buf + 4, &mm) && mm > 0) {
-            struct cal_run_req req = { .ref_mm = mm };
+        if (cal_run_parse_cmd(buf + 4, &mm, &id)) {
+            struct cal_run_req req = { .ref_mm = mm, .anchor_id = id };
 
             if (cal_run_busy) {
                 ble_log_send("CAL FAIL busy\n");
@@ -509,7 +543,7 @@ void cal_run_on_rx(const uint8_t *data, uint16_t len)
             return;
         }
     }
-    ble_log_send("CAL ERR cal <mm>\n");
+    ble_log_send("CAL ERR <mm> [id]\n");
 }
 
 void cal_run_start(void)
