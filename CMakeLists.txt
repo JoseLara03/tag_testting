@@ -26,6 +26,7 @@ target_sources(app PRIVATE
     src/mpoll_core.c
     src/anchor_tab.c
     src/sf_sync.c
+    src/dl_rx.c
     src/uwb_ss_initiator.c
     src/tag_alert.c
     src/motion.c

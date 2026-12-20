@@ -135,12 +135,42 @@ static void test_scan_join(void)
     CHECK(uwb_net_handle(&c, &b) == UWB_ACT_SEND_JOIN);
     CHECK(c.state == UWB_ST_JOINING);
 
-    /* GRANT_MISS retries up to N, then back to SCAN. */
+    /* Re-pinned for plan 4 (B6/R4): in a TWR cell a direct GRANT_MISS does not
+     * resend the JOIN at once -- the tag waits UWB_NET_RELAY_GRANT_WAIT_SF
+     * superframes listening for a GRANT relayed through the anchors, then
+     * JOINs again. JOIN_RETRY_MAX still bounds the JOIN attempts; each one
+     * gets its full relay window before the next (or before SCAN). */
+    uint32_t fc = 5;
     struct uwb_net_event miss; memset(&miss, 0, sizeof(miss)); miss.kind = UWB_EV_GRANT_MISS;
+    for (int i = 1; i <= UWB_NET_JOIN_RETRY_MAX; i++) {
+        CHECK(uwb_net_handle(&c, &miss) == UWB_ACT_NONE);
+        CHECK(c.state == UWB_ST_JOINING);
+        for (uint32_t w = 1; w <= UWB_NET_RELAY_GRANT_WAIT_SF; w++) {
+            struct uwb_net_event bw = ev_beacon(fc + w, false, 0);
+            CHECK(uwb_net_handle(&c, &bw) == UWB_ACT_NONE);   /* listen only */
+            CHECK(c.state == UWB_ST_JOINING);
+            CHECK(uwb_net_dl_listen_due(&c));
+        }
+        fc += UWB_NET_RELAY_GRANT_WAIT_SF + 1u;
+        struct uwb_net_event bj = ev_beacon(fc, false, 0);
+        uint32_t a = uwb_net_handle(&c, &bj);
+        if (i < UWB_NET_JOIN_RETRY_MAX) {
+            CHECK(a == UWB_ACT_SEND_JOIN);
+            CHECK(c.state == UWB_ST_JOINING);
+        } else {
+            CHECK(a == UWB_ACT_NONE);                         /* Nth failure */
+            CHECK(c.state == UWB_ST_SCAN);
+        }
+    }
+
+    /* BLINK cell (no relay): the old JOIN-every-superframe behaviour, unchanged. */
+    struct uwb_net_ctx cb; uwb_net_init(&cb, EUI); cb.blink_mode = true;
+    CHECK(uwb_net_handle(&cb, &b) == UWB_ACT_SEND_JOIN);
+    CHECK(!uwb_net_dl_listen_due(&cb));
     for (int i = 1; i < UWB_NET_JOIN_RETRY_MAX; i++)
-        CHECK(uwb_net_handle(&c, &miss) == UWB_ACT_SEND_JOIN);
-    CHECK(uwb_net_handle(&c, &miss) == UWB_ACT_NONE);   /* Nth failure */
-    CHECK(c.state == UWB_ST_SCAN);
+        CHECK(uwb_net_handle(&cb, &miss) == UWB_ACT_SEND_JOIN);
+    CHECK(uwb_net_handle(&cb, &miss) == UWB_ACT_NONE);   /* Nth failure */
+    CHECK(cb.state == UWB_ST_SCAN);
 }
 
 static void test_grant_discover(void)
@@ -1327,8 +1357,291 @@ static void test_twr_static_skip_meets_every_naming_phase(void)
 	}
 }
 
+/* ---- plan 4 Task 12: relay-granted reservation, pinned slot ---- */
+
+static struct uwb_net_event ev_relay_grant(uint16_t sa, uint8_t slot, uint16_t period,
+                                           uint16_t phase, uint16_t lease)
+{
+    struct uwb_net_event e; memset(&e, 0, sizeof(e));
+    e.kind = UWB_EV_GRANT; e.relay_grant = true;
+    e.g_short_addr = sa; e.g_lease = lease;
+    e.resv_slot = slot; e.resv_period_sf = period; e.resv_phase = phase;
+    return e;
+}
+
+/* Fresh ctx, JOIN sent at fc 10 and its direct window missed. */
+static void to_join_wait(struct uwb_net_ctx *c)
+{
+    uwb_net_init(c, EUI);
+    struct uwb_net_event b = ev_beacon(10, false, 0);
+    CHECK(uwb_net_handle(c, &b) == UWB_ACT_SEND_JOIN);
+    struct uwb_net_event m; memset(&m, 0, sizeof(m)); m.kind = UWB_EV_GRANT_MISS;
+    CHECK(uwb_net_handle(c, &m) == UWB_ACT_NONE);
+}
+
+/* Relayed and pinned, then DISCOVERED -> RANGING. */
+static void to_pinned_ranging(struct uwb_net_ctx *c, uint8_t slot)
+{
+    to_join_wait(c);
+    struct uwb_net_event g = ev_relay_grant(0x0107, slot, 1, 0, UWB_NET_LEASE_SF);
+    CHECK(uwb_net_handle(c, &g) == UWB_ACT_RUN_DISCOVER);
+    struct uwb_net_event d; memset(&d, 0, sizeof(d)); d.kind = UWB_EV_DISCOVERED; d.n_anchors = 4;
+    uwb_net_handle(c, &d);
+    CHECK(c->state == UWB_ST_RANGING);
+}
+
+static void test_relay_grant_confirms_join(void)
+{
+    struct uwb_net_ctx c; to_join_wait(&c);
+    c.tier = UWB_TIER_IDLE;              /* motion's choice: the relay GRANT has no tier */
+    struct uwb_net_event g = ev_relay_grant(0x0107, 9, 1, 0, 75);
+    CHECK(uwb_net_handle(&c, &g) == UWB_ACT_RUN_DISCOVER);
+    CHECK(c.state == UWB_ST_DISCOVER);
+    CHECK(c.pinned && c.tx_slot == 9);
+    CHECK(c.short_addr == 0x0107 && c.lease_remaining == 75);
+    CHECK(c.tier == UWB_TIER_IDLE);      /* kept (R13) */
+    CHECK(c.seat_id == 0);               /* no seat id on the relay path (R13) */
+    CHECK(c.last_sched_fc == 10);
+
+    /* It also lands in the very JOIN superframe (before the miss). */
+    struct uwb_net_ctx c2; uwb_net_init(&c2, EUI);
+    struct uwb_net_event b = ev_beacon(3, false, 0); uwb_net_handle(&c2, &b);
+    CHECK(uwb_net_handle(&c2, &g) == UWB_ACT_RUN_DISCOVER && c2.pinned);
+
+    /* A reservation the FSM cannot honour is not a GRANT: no 0xFF/out-of-range
+     * slot, no period 0. The tag stays JOINING and keeps waiting. */
+    static const struct { uint8_t slot; uint16_t period; } bad[] = {
+        { 0xFF, 1 }, { UWB_FRAME_N_CFP, 1 }, { 3, 0 },
+    };
+    for (unsigned i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        struct uwb_net_ctx cb; to_join_wait(&cb);
+        struct uwb_net_event gb = ev_relay_grant(0x0107, bad[i].slot, bad[i].period, 0, 75);
+        CHECK(uwb_net_handle(&cb, &gb) == UWB_ACT_NONE);
+        CHECK(cb.state == UWB_ST_JOINING && !cb.pinned);
+    }
+
+    /* BLINK cells have no relay: a relayed GRANT is ignored there. */
+    struct uwb_net_ctx cbl; uwb_net_init(&cbl, EUI); cbl.blink_mode = true;
+    uwb_net_handle(&cbl, &b);
+    CHECK(uwb_net_handle(&cbl, &g) == UWB_ACT_NONE && cbl.state == UWB_ST_JOINING);
+
+    /* A direct GRANT is never pinned. */
+    struct uwb_net_ctx cd; to_join_wait(&cd);
+    struct uwb_net_event gd = ev_grant(0x0007, 3, UWB_TIER_FAST, 75);
+    CHECK(uwb_net_handle(&cd, &gd) == UWB_ACT_RUN_DISCOVER && !cd.pinned);
+}
+
+/* Review Focus 6 / R6: a pinned tag synced only by ABCNs is never in the beacon
+ * slot map. It must still discover and sweep in its pinned slot, and never fall
+ * to SCAN for lack of a map, however long that lasts. */
+static void test_pinned_survives_abcn_only_sync(void)
+{
+    struct uwb_net_ctx c; to_join_wait(&c);
+    struct uwb_net_event g = ev_relay_grant(0x0107, 9, 1, 0, UWB_NET_LEASE_SF);
+    uwb_net_handle(&c, &g);
+
+    /* DISCOVER: absent from the map, still discovers (not SLEEP). */
+    struct uwb_net_event b = ev_beacon(11, false, 0);
+    uint32_t a = uwb_net_handle(&c, &b);
+    CHECK(a & UWB_ACT_RUN_DISCOVER);
+    CHECK(!(a & UWB_ACT_SLEEP) && !(a & UWB_ACT_TO_SCAN));
+
+    struct uwb_net_event d; memset(&d, 0, sizeof(d)); d.kind = UWB_EV_DISCOVERED; d.n_anchors = 4;
+    uwb_net_handle(&c, &d);
+    CHECK(c.state == UWB_ST_RANGING);
+
+    bool saw_ka = false;
+    for (uint32_t fc = 12; fc < 12u + 3u * UWB_NET_SCHED_GAP_MAX; fc++) {
+        struct uwb_net_event bi = ev_beacon(fc, false, 0);   /* never in_map */
+        a = uwb_net_handle(&c, &bi);
+        CHECK(!(a & UWB_ACT_TO_SCAN));
+        CHECK(a & UWB_ACT_RUN_SWEEP);
+        CHECK(c.state == UWB_ST_RANGING);
+        CHECK(c.tx_slot == 9 && c.pinned);
+        if (a & UWB_ACT_SEND_KEEPALIVE) saw_ka = true;
+    }
+    CHECK(saw_ka);   /* the seat is still renewed */
+
+    /* A map entry with another slot does not move a pinned tag. */
+    struct uwb_net_event bm = ev_beacon(500, true, 2);
+    uwb_net_handle(&c, &bm);
+    CHECK(c.tx_slot == 9);
+
+    /* A still pinned tag: the static cap still applies, no realign to skip 1
+     * (it never sees a naming, but its reservation stands every superframe). */
+    struct uwb_net_ctx cs; to_pinned_ranging(&cs, 9);
+    for (uint32_t fc = 11; fc < 200; fc += 5) {
+        struct uwb_net_event bi = ev_beacon(fc, false, 0);
+        uwb_net_handle(&cs, &bi);
+        if (!uwb_net_dl_listen_due(&cs))
+            CHECK(uwb_net_effective_skip(&cs, UWB_TIER_IDLE) == UWB_TWR_STATIC_SKIP_CAP);
+    }
+}
+
+/* A reservation with a period sweeps only on its phase, and sleeps between. */
+static void test_pinned_period_phase(void)
+{
+    struct uwb_net_ctx c; to_join_wait(&c);
+    struct uwb_net_event g = ev_relay_grant(0x0107, 4, 2, 1, UWB_NET_LEASE_SF);
+    uwb_net_handle(&c, &g);
+    struct uwb_net_event d; memset(&d, 0, sizeof(d)); d.kind = UWB_EV_DISCOVERED; d.n_anchors = 4;
+    uwb_net_handle(&c, &d);
+    for (uint32_t fc = 20; fc < 20u + 2u * UWB_NET_SCHED_GAP_MAX; fc++) {
+        struct uwb_net_event bi = ev_beacon(fc, false, 0);
+        uint32_t a = uwb_net_handle(&c, &bi);
+        bool due = (fc % 2u) == 1u;
+        CHECK(((a & UWB_ACT_RUN_SWEEP) != 0) == due);
+        CHECK(((a & UWB_ACT_SLEEP) != 0) == !due);
+        CHECK(!(a & UWB_ACT_TO_SCAN) && c.state == UWB_ST_RANGING);
+    }
+}
+
+/* B6/R4/R5: without any GRANT the tag JOINs again after exactly
+ * UWB_NET_RELAY_GRANT_WAIT_SF listened superframes, and the waiting superframes
+ * do not consume the JOIN retry budget. */
+static void test_relay_grant_wait_expires(void)
+{
+    CHECK(UWB_NET_RELAY_GRANT_WAIT_SF == 5u);   /* ABCN_PHASES + 1 (R5) */
+    struct uwb_net_ctx c; to_join_wait(&c);
+    CHECK(c.join_retries == 1);
+    for (uint32_t fc = 11; fc <= 10u + UWB_NET_RELAY_GRANT_WAIT_SF; fc++) {
+        struct uwb_net_event b = ev_beacon(fc, false, 0);
+        CHECK(uwb_net_handle(&c, &b) == UWB_ACT_NONE);
+        CHECK(uwb_net_dl_listen_due(&c));
+        CHECK(c.join_retries == 1);
+    }
+    struct uwb_net_event b = ev_beacon(11u + UWB_NET_RELAY_GRANT_WAIT_SF, false, 0);
+    CHECK(uwb_net_handle(&c, &b) == UWB_ACT_SEND_JOIN);
+    CHECK(c.state == UWB_ST_JOINING && c.join_retries == 1);
+
+    /* Missed beacons count as superframes of the wait (frame counters, not
+     * events): the first beacon after a long gap JOINs again at once. */
+    struct uwb_net_ctx cg; to_join_wait(&cg);
+    struct uwb_net_event bl = ev_beacon(40, false, 0);
+    CHECK(uwb_net_handle(&cg, &bl) == UWB_ACT_SEND_JOIN);
+
+    /* A gateway restart (counter jumps back) ends the wait too. */
+    struct uwb_net_ctx cr; to_join_wait(&cr);
+    struct uwb_net_event bb = ev_beacon(2, false, 0);
+    CHECK(uwb_net_handle(&cr, &bb) == UWB_ACT_SEND_JOIN);
+
+    /* A relayed GRANT late in the window still confirms the JOIN. */
+    struct uwb_net_ctx cl; to_join_wait(&cl);
+    struct uwb_net_event b5 = ev_beacon(10u + UWB_NET_RELAY_GRANT_WAIT_SF, false, 0);
+    uwb_net_handle(&cl, &b5);
+    struct uwb_net_event g = ev_relay_grant(0x0107, 9, 1, 0, 75);
+    CHECK(uwb_net_handle(&cl, &g) == UWB_ACT_RUN_DISCOVER && cl.pinned);
+    CHECK(!uwb_net_dl_listen_due(&cl));   /* joined: the GRANT listen is over */
+}
+
+/* Plan 3 behaviour intact: an UNpinned tag absent from the map beyond
+ * UWB_NET_SCHED_GAP_MAX still falls to SCAN. */
+static void test_unpinned_still_falls_to_scan(void)
+{
+    struct uwb_net_ctx c; to_ranging(&c, UWB_TIER_FAST);
+    CHECK(!c.pinned);
+    bool scan = false;
+    for (uint32_t fc = 1; fc <= UWB_NET_SCHED_GAP_MAX + 2u && !scan; fc++) {
+        struct uwb_net_event b = ev_beacon(fc, false, 0);
+        uint32_t a = uwb_net_handle(&c, &b);
+        CHECK(!(a & UWB_ACT_RUN_SWEEP));
+        if (a & UWB_ACT_TO_SCAN) { scan = true; CHECK(fc > UWB_NET_SCHED_GAP_MAX); }
+    }
+    CHECK(scan && c.state == UWB_ST_SCAN);
+}
+
+/* RESCAN (beacon loss) and SCAN clear the pin; the next JOIN starts clean. */
+static void test_rescan_clears_pin(void)
+{
+    struct uwb_net_ctx c; to_pinned_ranging(&c, 9);
+    struct uwb_net_event miss; memset(&miss, 0, sizeof(miss)); miss.kind = UWB_EV_BEACON_MISS;
+    for (unsigned i = 1; i < UWB_NET_MISS_MAX; i++) uwb_net_handle(&c, &miss);
+    CHECK(uwb_net_handle(&c, &miss) == UWB_ACT_TO_SCAN);
+    CHECK(c.state == UWB_ST_SCAN && !c.pinned);
+
+    /* Pinned in DISCOVER: same. */
+    struct uwb_net_ctx cd; to_join_wait(&cd);
+    struct uwb_net_event g = ev_relay_grant(0x0107, 9, 1, 0, 75);
+    uwb_net_handle(&cd, &g);
+    for (unsigned i = 0; i < UWB_NET_MISS_MAX; i++) uwb_net_handle(&cd, &miss);
+    CHECK(cd.state == UWB_ST_SCAN && !cd.pinned);
+
+    /* Re-JOIN after it and a direct GRANT: not pinned, unpinned rules apply. */
+    struct uwb_net_event b = ev_beacon(900, false, 0);
+    CHECK(uwb_net_handle(&c, &b) & UWB_ACT_SEND_JOIN);
+    struct uwb_net_event gd = ev_grant(0x0007, 3, UWB_TIER_FAST, 75);
+    uwb_net_handle(&c, &gd);
+    CHECK(!c.pinned && c.state == UWB_ST_DISCOVER);
+}
+
+/* R5: after a KEEPALIVE a pinned tag listens to the ABCN region for its CONFIG
+ * for UWB_NET_RELAY_GRANT_WAIT_SF superframes, at skip 1. An unpinned TWR tag
+ * (direct: the gateway sends it no relayed CONFIG) does not. */
+static void test_pinned_listens_after_keepalive(void)
+{
+    struct uwb_net_ctx c; to_pinned_ranging(&c, 9);
+    CHECK(!uwb_net_dl_listen_due(&c));
+    c.lease_remaining = UWB_NET_LEASE_SF / 2;
+    struct uwb_net_event b = ev_beacon(100, false, 0);
+    CHECK(uwb_net_handle(&c, &b) & UWB_ACT_SEND_KEEPALIVE);
+    for (uint32_t fc = 101; fc <= 100u + UWB_NET_RELAY_GRANT_WAIT_SF; fc++) {
+        CHECK(uwb_net_dl_listen_due(&c));
+        CHECK(uwb_net_effective_skip(&c, UWB_TIER_IDLE) == 1u);
+        struct uwb_net_event bi = ev_beacon(fc, false, 0);
+        uwb_net_handle(&c, &bi);
+    }
+    CHECK(!uwb_net_dl_listen_due(&c));
+    CHECK(uwb_net_effective_skip(&c, UWB_TIER_IDLE) == UWB_TWR_STATIC_SKIP_CAP);
+
+    struct uwb_net_ctx cu; to_ranging(&cu, UWB_TIER_FAST);
+    cu.lease_remaining = UWB_NET_LEASE_SF / 2;
+    struct uwb_net_event bu = ev_beacon(2, true, 3);
+    CHECK(uwb_net_handle(&cu, &bu) & UWB_ACT_SEND_KEEPALIVE);
+    CHECK(!uwb_net_dl_listen_due(&cu));
+}
+
+/* B1: TWR_POS_F_INFO on the first fix after a (re)join, on a change of the
+ * answered-anchor set (order does not matter), and every UWB_POS_INFO_EVERY. */
+static void test_pos_info_due(void)
+{
+    const uint16_t s1[4] = { 1, 2, 3, 4 };
+    const uint16_t s1r[4] = { 4, 3, 2, 1 };
+    const uint16_t s2[3] = { 1, 2, 5 };
+    struct uwb_net_ctx c; to_ranging(&c, UWB_TIER_FAST);
+
+    CHECK(UWB_POS_INFO_EVERY == 25u);
+    CHECK(uwb_net_pos_info_due(&c, s1, 4));          /* first fix after join */
+    CHECK(!uwb_net_pos_info_due(&c, s1, 4));
+    CHECK(!uwb_net_pos_info_due(&c, s1r, 4));        /* same set, new order */
+    CHECK(uwb_net_pos_info_due(&c, s2, 3));          /* set changed */
+    CHECK(uwb_net_pos_info_due(&c, s1, 3));          /* subset: changed */
+    int n_info = 0, last = 0;
+    for (int i = 1; i <= 3 * (int)UWB_POS_INFO_EVERY; i++) {
+        if (uwb_net_pos_info_due(&c, s1, 3)) { n_info++; CHECK(i - last == (int)UWB_POS_INFO_EVERY); last = i; }
+    }
+    CHECK(n_info == 3);
+
+    /* A rejoin (any GRANT) asks for a TAGINFO again. */
+    struct uwb_net_ctx c2; to_ranging(&c2, UWB_TIER_FAST);
+    CHECK(uwb_net_pos_info_due(&c2, s1, 4));
+    c2.state = UWB_ST_SCAN;
+    struct uwb_net_event b = ev_beacon(50, false, 0); uwb_net_handle(&c2, &b);
+    struct uwb_net_event g = ev_relay_grant(0x0107, 9, 1, 0, 75);
+    uwb_net_handle(&c2, &g);
+    CHECK(uwb_net_pos_info_due(&c2, s1, 4));
+    CHECK(!uwb_net_pos_info_due(NULL, s1, 4));
+}
+
 int main(void)
 {
+    test_relay_grant_confirms_join();
+    test_pinned_survives_abcn_only_sync();
+    test_pinned_period_phase();
+    test_relay_grant_wait_expires();
+    test_unpinned_still_falls_to_scan();
+    test_rescan_clears_pin();
+    test_pinned_listens_after_keepalive();
+    test_pos_info_due();
     test_proto_ver_matches_frame_module();
     test_init();
     test_tier_params();

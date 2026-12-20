@@ -28,6 +28,7 @@
 struct anchor_tab_entry {
 	uint16_t addr;
 	uint8_t  hop;		/* ABCN hop of the last frame heard (1..3) */
+	int8_t   abcn_slot;	/* ABCN slot 0..SF_ABCN_N_SLOTS-1 from its tx_offset, -1 if not exact */
 	int32_t  x_mm, y_mm, z_mm;
 	float    ema_x10;	/* EMA of level_x10, alpha 0.3 */
 	uint8_t  miss;
@@ -40,8 +41,18 @@ struct anchor_tab {
 
 void    anchor_tab_init(struct anchor_tab *t);
 void    anchor_tab_round_begin(struct anchor_tab *t);
+/* tx_offset_hi32: the ABCN's announced offset from the superframe start; the
+ * entry's abcn_slot is its exact inverse over the tag's copy of the ANCLA
+ * layout (sf_sync.h SF_ABCN_*), -1 when it is not on a slot boundary or not
+ * an anchor slot (plan 4, ruling R10). */
 void    anchor_tab_heard(struct anchor_tab *t, uint16_t addr, uint8_t hop,
+			 uint32_t tx_offset_hi32,
 			 int32_t x_mm, int32_t y_mm, int32_t z_mm, int16_t level_x10);
+/* The ABCN slot of the valid entry with the highest level (ema) among those
+ * whose slot is known; true and *slot set, or false (none, slot untouched).
+ * Informational since ruling R5: the downlink listen covers the whole ABCN
+ * region, not one anchor's slot. */
+bool    anchor_tab_best_slot(const struct anchor_tab *t, uint8_t *slot);
 void    anchor_tab_round_end(struct anchor_tab *t);
 /* Up to 4 valid entries by ema desc (ties -> lower addr). If the set has >= 3
  * anchors and its largest twice-triangle area is below ANCHOR_TAB_SPREAD_MIN_M2,

@@ -95,6 +95,11 @@ uint16_t uwb_net_effective_skip(const struct uwb_net_ctx *c, uwb_tier_t t)
     struct uwb_tier_params tp;
 
     uwb_net_get_tier_params(t, &tp);   /* applies UWB_LISTEN_SKIP_CAP, never 0 */
+    /* A downlink-listen window (relayed GRANT / CONFIG) is consecutive
+     * superframes: a skip would sleep through the copies it waits for. */
+    if (uwb_net_dl_listen_due(c)) {
+        return 1u;
+    }
     if (c != NULL && !c->blink_mode && t == UWB_TIER_IDLE) {
         /* Naming overdue: the last superframe that named us is a whole naming
          * period behind, so our wake phase no longer meets the gateway's.
@@ -198,6 +203,103 @@ void uwb_net_init(struct uwb_net_ctx *c, const uint8_t eui[8])
 
 static uint32_t uwb_net_handle_core(struct uwb_net_ctx *c, const struct uwb_net_event *ev);
 
+/* Every entry to SCAN: the seat, and with it a pinned reservation, is gone. */
+static void to_scan(struct uwb_net_ctx *c)
+{
+    c->state     = UWB_ST_SCAN;
+    c->pinned    = false;
+    c->join_wait = false;
+    c->dl_listen = false;
+}
+
+/* Whether this beacon schedules us, latching the slot when it does. The ONE
+ * place every TWR in_map gate reads (ruling R6): a pinned tag's reservation
+ * stands in for the slot map, which never names it (it is out of the
+ * gateway's rotation and usually synced by ABCNs only). For a pinned tag the
+ * gap clock is held at the current superframe on every beacon, so neither
+ * UWB_NET_SCHED_GAP_MAX nor the static-skip realign of
+ * uwb_net_effective_skip() ever runs on it. */
+static bool take_schedule(struct uwb_net_ctx *c, const struct uwb_net_event *ev)
+{
+    if (c->pinned) {
+        uint16_t p = c->resv_period_sf != 0u ? c->resv_period_sf : 1u;
+
+        c->last_sched_fc = ev->frame_counter;
+        return (ev->frame_counter % p) == (uint32_t)(c->resv_phase % p);
+    }
+    if (ev->in_map) {
+        c->tx_slot       = ev->map_slot;
+        c->last_sched_fc = ev->frame_counter;
+        return true;
+    }
+    return false;
+}
+
+/* A pinned tag's CONFIG comes through the relays after its KEEPALIVE reaches
+ * the gateway (the KEEPALIVE is the ack): listen for the same window as for a
+ * relayed GRANT. Must run after c->frame_counter took this beacon's. */
+static void note_keepalive(struct uwb_net_ctx *c)
+{
+    if (c->pinned && !c->blink_mode) {
+        c->dl_listen   = true;
+        c->dl_until_fc = c->frame_counter + UWB_NET_RELAY_GRANT_WAIT_SF;
+    }
+}
+
+bool uwb_net_dl_listen_due(const struct uwb_net_ctx *c)
+{
+    if (c == NULL || c->blink_mode) {
+        return false;
+    }
+    if (c->state == UWB_ST_JOINING) {
+        return true;
+    }
+    /* The next superframe is frame_counter + 1 at the earliest: due while it
+     * is <= dl_until_fc. Signed difference, wrap-safe. */
+    return c->pinned && c->dl_listen &&
+           (c->state == UWB_ST_DISCOVER || c->state == UWB_ST_RANGING) &&
+           (int32_t)(c->dl_until_fc - c->frame_counter) > 0;
+}
+
+static bool same_set(const uint16_t *a, uint8_t na, const uint16_t *b, uint8_t nb)
+{
+    if (na != nb) {
+        return false;
+    }
+    for (uint8_t i = 0; i < na; i++) {
+        bool found = false;
+
+        for (uint8_t j = 0; j < nb && !found; j++) {
+            found = a[i] == b[j];
+        }
+        if (!found) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool uwb_net_pos_info_due(struct uwb_net_ctx *c, const uint16_t *anchors, uint8_t n)
+{
+    if (c == NULL || (anchors == NULL && n != 0u)) {
+        return false;
+    }
+    if (n > 4u) {
+        n = 4u;
+    }
+    if (c->info_valid && same_set(anchors, n, c->info_set, c->info_n) &&
+        ++c->info_since < UWB_POS_INFO_EVERY) {
+        return false;
+    }
+    c->info_valid = true;
+    c->info_n     = n;
+    for (uint8_t i = 0; i < n; i++) {
+        c->info_set[i] = anchors[i];
+    }
+    c->info_since = 0;
+    return true;
+}
+
 /* Age the seat's lease by the superframes that actually elapsed since the last
  * beacon we saw, not by one.
  *
@@ -297,10 +399,32 @@ static uint32_t uwb_net_handle_core(struct uwb_net_ctx *c, const struct uwb_net_
 
     case UWB_ST_JOINING:
         if (ev->kind == UWB_EV_GRANT) {
+            if (ev->relay_grant) {
+                /* Relayed GRANT (plan 4): no tier, no seat id (R13) -- the tag
+                 * keeps its own tier and seat_id 0 (the gateway keys the
+                 * KEEPALIVE by short address). The reservation is the
+                 * schedule. One the FSM cannot honour (no slot, a slot past
+                 * the CFP, period 0) is not a GRANT: keep waiting. BLINK cells
+                 * have no relay. */
+                if (c->blink_mode || ev->resv_slot >= UWB_FRAME_N_CFP ||
+                    ev->resv_period_sf == 0u) {
+                    return UWB_ACT_NONE;
+                }
+                c->seat_id        = 0;
+                c->tx_slot        = ev->resv_slot;
+                c->resv_period_sf = ev->resv_period_sf;
+                c->resv_phase     = ev->resv_phase;
+                c->pinned         = true;
+            } else {
+                c->seat_id = ev->g_slot;
+                c->tier    = (uwb_tier_t)ev->g_tier;
+                c->pinned  = false;
+            }
             c->short_addr      = ev->g_short_addr;
-            c->seat_id         = ev->g_slot;
-            c->tier            = (uwb_tier_t)ev->g_tier;
             c->lease_remaining = ev->g_lease;
+            c->join_wait       = false;
+            c->dl_listen       = false;
+            c->info_valid      = false;   /* first fix after (re)join: INFO */
             c->miss_count      = 0;
             /* Start the unscheduled-gap clock now. Left at 0 it would already
              * look like a 4-billion-superframe gap against any live gateway
@@ -313,17 +437,42 @@ static uint32_t uwb_net_handle_core(struct uwb_net_ctx *c, const struct uwb_net_
             return UWB_ACT_RUN_DISCOVER;
         }
         if (ev->kind == UWB_EV_GRANT_MISS) {
-            if (++c->join_retries >= UWB_NET_JOIN_RETRY_MAX) {
-                c->state = UWB_ST_SCAN;
-                return UWB_ACT_NONE;
+            if (c->blink_mode) {
+                if (++c->join_retries >= UWB_NET_JOIN_RETRY_MAX) {
+                    to_scan(c);
+                    return UWB_ACT_NONE;
+                }
+                return UWB_ACT_SEND_JOIN;
             }
-            return UWB_ACT_SEND_JOIN;
+            /* TWR cell (B6/R4): the direct GRANT window was empty, but an
+             * anchor may have heard the JOIN and the gateway answers through
+             * the relays at the earliest two superframes later. Wait for it
+             * instead of re-JOINing every superframe; the retry budget counts
+             * JOIN attempts only, and SCAN waits for the last window. */
+            c->join_retries++;
+            c->join_wait = true;
+            c->join_fc   = c->frame_counter;
+            return UWB_ACT_NONE;
         }
         if (ev->kind == UWB_EV_BEACON &&
             ev->proto_ver == UWB_NET_PROTO_VER) {
             c->miss_count = 0;
             c->frame_counter = ev->frame_counter;
-            return UWB_ACT_SEND_JOIN;   /* retry each beacon until GRANT */
+            if (c->blink_mode) {
+                return UWB_ACT_SEND_JOIN;   /* retry each beacon until GRANT */
+            }
+            /* Elapsed superframes by frame counter, so missed superframes count
+             * and a counter that jumps back (gateway restart) ends the wait. */
+            if (c->join_wait &&
+                (uint32_t)(ev->frame_counter - c->join_fc) <= UWB_NET_RELAY_GRANT_WAIT_SF) {
+                return UWB_ACT_NONE;        /* listen (uwb_net_dl_listen_due) */
+            }
+            c->join_wait = false;
+            if (c->join_retries >= UWB_NET_JOIN_RETRY_MAX) {
+                to_scan(c);
+                return UWB_ACT_NONE;
+            }
+            return UWB_ACT_SEND_JOIN;
         }
         return UWB_ACT_NONE;
 
@@ -349,7 +498,7 @@ static uint32_t uwb_net_handle_core(struct uwb_net_ctx *c, const struct uwb_net_
         }
         if (ev->kind == UWB_EV_BEACON_MISS) {
             if (++c->miss_count >= UWB_NET_MISS_MAX) {
-                c->state = UWB_ST_SCAN; c->miss_count = 0;
+                to_scan(c); c->miss_count = 0;
                 return UWB_ACT_TO_SCAN;
             }
             return UWB_ACT_NONE;
@@ -358,12 +507,12 @@ static uint32_t uwb_net_handle_core(struct uwb_net_ctx *c, const struct uwb_net_
             c->miss_count = 0;
             lease_age(c, ev);
             c->frame_counter = ev->frame_counter;
-            if (ev->in_map) {
-                c->tx_slot       = ev->map_slot;
-                c->last_sched_fc = ev->frame_counter;
-            } else if ((uint32_t)(ev->frame_counter - c->last_sched_fc) >
-                       UWB_NET_SCHED_GAP_MAX) {
-                c->state = UWB_ST_SCAN;
+            const bool sched = take_schedule(c, ev);
+
+            if (!sched && !c->pinned &&
+                (uint32_t)(ev->frame_counter - c->last_sched_fc) >
+                UWB_NET_SCHED_GAP_MAX) {
+                to_scan(c);
                 return UWB_ACT_TO_SCAN;
             }
 
@@ -381,8 +530,9 @@ static uint32_t uwb_net_handle_core(struct uwb_net_ctx *c, const struct uwb_net_
             if (c->lease_remaining <= (UWB_NET_LEASE_SF / 2)) {
                 act |= UWB_ACT_SEND_KEEPALIVE;
                 c->lease_remaining = UWB_NET_LEASE_SF;   /* optimistic renew */
+                note_keepalive(c);
             }
-            if (!ev->in_map) {
+            if (!sched) {
                 return act | UWB_ACT_SLEEP;
             }
             return act | UWB_ACT_RUN_DISCOVER;   /* retry until >= MIN_ANCHORS */
@@ -392,7 +542,7 @@ static uint32_t uwb_net_handle_core(struct uwb_net_ctx *c, const struct uwb_net_
     case UWB_ST_RANGING:
         if (ev->kind == UWB_EV_BEACON_MISS) {
             if (++c->miss_count >= UWB_NET_MISS_MAX) {
-                c->state = UWB_ST_SCAN; c->miss_count = 0;
+                to_scan(c); c->miss_count = 0;
                 return UWB_ACT_TO_SCAN;
             }
             return UWB_ACT_NONE;            /* never TX on a missed beacon */
@@ -435,15 +585,14 @@ static uint32_t uwb_net_handle_core(struct uwb_net_ctx *c, const struct uwb_net_
              * reaches UWB_ACT_SEND_BLINK. Caught on the bench, not in review:
              * the symptom was E2/E4 discovery traffic recurring every ~15 s
              * with no BLINK ever going out. */
-            if (!c->blink_mode) {
-                if (ev->in_map) {
-                    c->tx_slot       = ev->map_slot;
-                    c->last_sched_fc = ev->frame_counter;
-                } else if ((uint32_t)(ev->frame_counter - c->last_sched_fc) >
-                           UWB_NET_SCHED_GAP_MAX) {
-                    c->state = UWB_ST_SCAN;
-                    return UWB_ACT_TO_SCAN;
-                }
+            /* Pinned (plan 4, R6): the reservation stands in for the map. */
+            const bool sched = c->blink_mode || take_schedule(c, ev);
+
+            if (!sched && !c->pinned &&
+                (uint32_t)(ev->frame_counter - c->last_sched_fc) >
+                UWB_NET_SCHED_GAP_MAX) {
+                to_scan(c);
+                return UWB_ACT_TO_SCAN;
             }
 
             uint32_t act = 0;
@@ -456,11 +605,12 @@ static uint32_t uwb_net_handle_core(struct uwb_net_ctx *c, const struct uwb_net_
                  * renewal once too many of these have gone by unconfirmed. */
                 if (c->blink_mode &&
                     ++c->blink_ka_cycles >= UWB_NET_BLINK_KA_CYCLES_MAX) {
-                    c->state = UWB_ST_SCAN;
+                    to_scan(c);
                     return UWB_ACT_TO_SCAN;
                 }
                 act |= UWB_ACT_SEND_KEEPALIVE;
                 c->lease_remaining = UWB_NET_LEASE_SF;   /* optimistic renew */
+                note_keepalive(c);
             }
             /* Not our turn this superframe: sleep rather than sweep. Under
              * contract v3 this is the ordinary case for every TWR tier but
@@ -468,7 +618,7 @@ static uint32_t uwb_net_handle_core(struct uwb_net_ctx *c, const struct uwb_net_
              * apply in BLINK mode -- see above, every admitted tag has a
              * slot every superframe and only the tier cadence below decides
              * whether it uses it. */
-            if (!c->blink_mode && !ev->in_map) {
+            if (!sched) {
                 return act | UWB_ACT_SLEEP;
             }
             /* Count participations, not frame counters -- see part_count in

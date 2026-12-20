@@ -2,13 +2,14 @@
 #include <stdio.h>
 
 #include "anchor_tab.h"
+#include "sf_sync.h"
 
 static int g_fail;
 #define CHECK(c) do { if (!(c)) { printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); g_fail++; } } while (0)
 
 static void hear(struct anchor_tab *t, uint16_t a, int16_t lv)
 {
-	anchor_tab_heard(t, a, 2, (int32_t)a * 1000, 0, 0, lv);
+	anchor_tab_heard(t, a, 2, 0u, (int32_t)a * 1000, 0, 0, lv);
 }
 
 static void test_select_order(void)
@@ -44,7 +45,7 @@ static void test_unknown_level(void)
 
 	anchor_tab_init(&t);
 	hear(&t, 1, -700);
-	anchor_tab_heard(&t, 1, 2, 5000, 6000, 0, ANCHOR_TAB_LEVEL_UNKNOWN);
+	anchor_tab_heard(&t, 1, 2, 0u, 5000, 6000, 0, ANCHOR_TAB_LEVEL_UNKNOWN);
 	CHECK(fabsf(t.e[0].ema_x10 - -700.0f) < 0.01f);
 	CHECK(anchor_tab_pos_m(&t, 1, &x, &y) && x == 5.0f && y == 6.0f);
 }
@@ -85,14 +86,14 @@ static void test_pos(void)
 	float x = 0, y = 0;
 
 	anchor_tab_init(&t);
-	anchor_tab_heard(&t, 7, 2, 1000, -2000, 0, -700);
+	anchor_tab_heard(&t, 7, 2, 0u, 1000, -2000, 0, -700);
 	CHECK(anchor_tab_pos_m(&t, 7, &x, &y) && x == 1.0f && y == -2.0f);
 	CHECK(!anchor_tab_pos_m(&t, 8, &x, &y));
 }
 
 static void put(struct anchor_tab *t, uint16_t a, uint8_t hop, int32_t x, int32_t y, int16_t lv)
 {
-	anchor_tab_heard(t, a, hop, x, y, 0, lv);
+	anchor_tab_heard(t, a, hop, 0u, x, y, 0, lv);
 }
 
 static void test_reporter_lowest_hop(void)
@@ -192,10 +193,67 @@ static void test_four_phased_anchors_all_present(void)
 		int ph = round % ANCHOR_TAB_ABCN_PHASES;
 		int32_t x = (ph & 1) ? 4000 : 0, y = (ph & 2) ? 4000 : 0;
 
-		anchor_tab_heard(&t, (uint16_t)(1 + ph), 1, x, y, 0, (int16_t)(-700 - 10 * ph));
+		anchor_tab_heard(&t, (uint16_t)(1 + ph), 1, 0u, x, y, 0, (int16_t)(-700 - 10 * ph));
 		anchor_tab_round_end(&t);
 	}
 	CHECK(anchor_tab_select(&t, out) == 4);
+}
+
+
+/* Plan 4 Task 12 (R10): the ABCN slot of each anchor, from its tx_offset. */
+#define HI32(uus) ((uint32_t)(uus) * 256u)   /* ANCLA LOCAL_UUS_TO_HI32 */
+
+static void test_layout_copies(void)
+{
+	/* Literal ANCLA values (abcn_sched.h at plan 4); tests/abcn_pin checks
+	 * them against the ANCLA header itself. */
+	CHECK(SF_ABCN_RM0_UUS == 2000u && SF_ABCN_SLOT_UUS == 1220u);
+	CHECK(SF_ABCN_N_SLOTS == 16u && SF_ABCN_GDL_SLOT == 16u);
+	CHECK(SF_ABCN_REGION_END_UUS == 22740u);
+	CHECK(SF_T_ABCN_MS == 24u);
+	CHECK(SF_ABCN_UUS_TO_HI32(SF_ABCN_RM0_UUS) == HI32(2000));
+}
+
+static void test_slot_from_offset(void)
+{
+	struct anchor_tab t;
+
+	anchor_tab_init(&t);
+	for (int sl = 0; sl < (int)SF_ABCN_N_SLOTS; sl++) {
+		anchor_tab_heard(&t, 1, 1, HI32(2000 + sl * 1220), 0, 0, 0, -700);
+		CHECK(t.e[0].abcn_slot == sl);
+	}
+	anchor_tab_heard(&t, 1, 1, HI32(2000 + 3 * 1220) + 1u, 0, 0, 0, -700);   /* off grid */
+	CHECK(t.e[0].abcn_slot == -1);
+	anchor_tab_heard(&t, 1, 1, HI32(1999), 0, 0, 0, -700);                  /* before slot 0 */
+	CHECK(t.e[0].abcn_slot == -1);
+	anchor_tab_heard(&t, 1, 1, HI32(2000 + 16 * 1220), 0, 0, 0, -700);       /* GDL: not an anchor slot */
+	CHECK(t.e[0].abcn_slot == -1);
+	anchor_tab_heard(&t, 1, 1, 0u, 0, 0, 0, -700);
+	CHECK(t.e[0].abcn_slot == -1);
+}
+
+static void test_best_slot(void)
+{
+	struct anchor_tab t;
+	uint8_t slot = 0xAA;
+
+	anchor_tab_init(&t);
+	CHECK(!anchor_tab_best_slot(&t, &slot) && slot == 0xAA);    /* none */
+	anchor_tab_heard(&t, 1, 1, HI32(2000 + 4 * 1220), 0, 0, 0, -800);
+	anchor_tab_heard(&t, 2, 2, HI32(2000 + 9 * 1220), 0, 0, 0, -650);
+	anchor_tab_heard(&t, 3, 1, 12345u, 0, 0, 0, -600);             /* strongest, slot unknown */
+	CHECK(anchor_tab_best_slot(&t, &slot) && slot == 9);
+	anchor_tab_heard(&t, 1, 1, HI32(2000 + 4 * 1220), 0, 0, 0, -400);
+	anchor_tab_heard(&t, 1, 1, HI32(2000 + 4 * 1220), 0, 0, 0, -400);
+	anchor_tab_heard(&t, 1, 1, HI32(2000 + 4 * 1220), 0, 0, 0, -400);
+	CHECK(anchor_tab_best_slot(&t, &slot) && slot == 4);
+	CHECK(!anchor_tab_best_slot(&t, NULL));
+
+	/* Only unknown slots: none. */
+	anchor_tab_init(&t);
+	anchor_tab_heard(&t, 3, 1, 12345u, 0, 0, 0, -600);
+	CHECK(!anchor_tab_best_slot(&t, &slot));
 }
 
 int main(void)
@@ -213,6 +271,9 @@ int main(void)
 	test_reporter_lowest_hop();
 	test_spread_replaces_weakest();
 	test_spread_all_collinear_kept();
+	test_layout_copies();
+	test_slot_from_offset();
+	test_best_slot();
 	if (g_fail) {
 		printf("anchor_tab: %d FAILED\n", g_fail);
 		return 1;

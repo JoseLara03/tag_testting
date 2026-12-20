@@ -67,19 +67,21 @@ LOG_MODULE_REGISTER(runner, LOG_LEVEL_INF);
 #define N_CAP               UWB_FRAME_N_CAP   /* 4 */
 #define N_CFP               UWB_FRAME_N_CFP   /* 11 */
 
-/* ABCN region of the TWR superframe (proto 7). Copied from the anchor repo,
- * ANCLA src/abcn_sched.h: ABCN_REGION_END_UUS = ABCN_RM0_UUS + ABCN_N_SLOTS *
- * ABCN_SLOT_UUS = 2000 + 16 * 930 = 16880 uus after the gateway beacon's
- * RMARKER. T_ABCN_MS = ceil(16880 uus * 1.025641 us/uus / 1000) = 18 ms. If
- * that header changes, change both numbers. */
-#define ABCN_REGION_END_UUS 16880u
-#define T_ABCN_MS \
-    ((uint32_t)(((uint64_t)ABCN_REGION_END_UUS * 1025641ULL + 999999999ULL) / 1000000000ULL))
-BUILD_ASSERT(T_ABCN_MS == 18u, "T_ABCN_MS drifted from ANCLA abcn_sched.h");
+/* ABCN region of the TWR superframe (proto 7, plan 4 layout). The numbers are
+ * the tag's COPIES of ANCLA src/abcn_sched.h in sf_sync.h (SF_ABCN_*):
+ * ABCN_REGION_END_UUS = ABCN_RM0_UUS + (ABCN_N_SLOTS + 1) * ABCN_SLOT_UUS =
+ * 2000 + 17 * 1220 = 22740 uus after the gateway beacon's RMARKER (16 anchor
+ * slots plus the gateway's GDL slot). T_ABCN_MS = ceil(22740 * 1.025641 /
+ * 1000) = 24 ms. This assert only checks the tag against ITSELF; the
+ * cross-repo check is tests/abcn_pin (compiled against the ANCLA header). */
+#define ABCN_REGION_END_UUS SF_ABCN_REGION_END_UUS
+#define T_ABCN_MS           SF_T_ABCN_MS
+BUILD_ASSERT(T_ABCN_MS == 24u, "T_ABCN_MS: re-derive from ANCLA abcn_sched.h (tests/abcn_pin)");
 BUILD_ASSERT(UWB_NET_DISCOVER_ROUNDS == ANCHOR_TAB_ABCN_PHASES,
              "a discovery event must span one ABCN phase cycle");
-/* Longest ABCN (41 + 16 B) airtime, rounded up to whole ms. */
-#define ABCN_AIR_MS         1u
+/* Longest ABCN airtime, rounded up to whole ms: 41 + 48 B DL block = 89 B
+ * (~1.15 ms at PLEN_256/850k) -> 2 (ruling R11; was 1 for 41 + 16 B). */
+#define ABCN_AIR_MS         2u
 
 /* The ONE place the CAP start is summed. TWR cell: beacon + guard + the ABCN
  * region. BLINK cell: no ABCN region, so the CAP follows the guard directly
@@ -994,8 +996,8 @@ static void runner_fn(void *p1, void *p2, void *p3)
                 if (want_discover &&
                     twr_abcn_parse(sync_rx_buf, (size_t)len, &asrc, &ab,
                                    &adl, &adl_len) == 0) {
-                    anchor_tab_heard(&atab, asrc, ab.hop, ab.x_mm, ab.y_mm,
-                                     ab.z_mm, lvl);
+                    anchor_tab_heard(&atab, asrc, ab.hop, ab.tx_offset_hi32,
+                                     ab.x_mm, ab.y_mm, ab.z_mm, lvl);
 #ifdef CONFIG_TAG_MPOLL_TRACE
                     LOG_INF("ABCN a=%04x h=%u lvl=%d off=%u t=%u", asrc, ab.hop, lvl,
                             (unsigned)ab.tx_offset_hi32, uwb_radio_now_ms());

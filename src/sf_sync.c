@@ -28,20 +28,35 @@ int sf_sync_classify(const uint8_t *buf, size_t len, struct sf_sync_src *out,
 		out->addr = 0;
 		out->hop = 0;
 		out->offset_us = 0;
+		out->is_gdl = false;
 		if (frame_counter != NULL) {
 			*frame_counter = fc;
 		}
 		return 0;
 	}
-	if (twr_abcn_parse(buf, len, &src, &ab, &dl, &dl_len) == 0 &&
-	    ab.hop >= 1u && ab.hop <= TWR_HOP_MAX) {
+	if (twr_abcn_parse(buf, len, &src, &ab, &dl, &dl_len) != 0) {
+		return -EBADMSG;
+	}
+	if (ab.hop >= 1u && ab.hop <= TWR_HOP_MAX) {
 		out->addr = src;
 		out->hop = ab.hop;
 		out->offset_us = sf_sync_offset_us(ab.tx_offset_hi32);
+		out->is_gdl = false;
 		if (frame_counter != NULL) {
 			*frame_counter = ab.frame_counter;
 		}
 		return 0;
+	}
+	/* The gateway's GDL frame (plan 4 D1): only its DL block is of use. */
+	if (ab.hop == 0u && src == TWR_ADDR_GW && dl_len > 0u) {
+		out->addr = 0;
+		out->hop = 0;
+		out->offset_us = sf_sync_offset_us(ab.tx_offset_hi32);
+		out->is_gdl = true;
+		if (frame_counter != NULL) {
+			*frame_counter = ab.frame_counter;
+		}
+		return SF_SYNC_GDL;
 	}
 	return -EBADMSG;
 }
@@ -56,6 +71,9 @@ bool sf_sync_better(const struct sf_sync_src *a, int16_t lvl_a,
 {
 	bool ga = a->hop == 0, gb = b->hop == 0;
 
+	if (a->is_gdl || b->is_gdl) {
+		return !a->is_gdl;   /* never pick a GDL; a real source beats one */
+	}
 	if (ga != gb) {
 		return ga;
 	}

@@ -2,6 +2,7 @@
 #include <string.h>
 
 #include "anchor_tab.h"
+#include "sf_sync.h"
 
 #define EMA_ALPHA   0.3f
 #define EMA_UNKNOWN (-2000.0f)
@@ -18,7 +19,20 @@ void anchor_tab_round_begin(struct anchor_tab *t)
 	}
 }
 
+/* Exact inverse of ANCLA abcn_offset_hi32() over the anchor slots 0..15. */
+static int8_t slot_from_offset(uint32_t off)
+{
+	const uint32_t base = SF_ABCN_UUS_TO_HI32(SF_ABCN_RM0_UUS);
+	const uint32_t step = SF_ABCN_UUS_TO_HI32(SF_ABCN_SLOT_UUS);
+
+	if (off < base || (off - base) % step != 0u || (off - base) / step >= SF_ABCN_N_SLOTS) {
+		return -1;
+	}
+	return (int8_t)((off - base) / step);
+}
+
 void anchor_tab_heard(struct anchor_tab *t, uint16_t addr, uint8_t hop,
+		      uint32_t tx_offset_hi32,
 		      int32_t x_mm, int32_t y_mm, int32_t z_mm, int16_t level_x10)
 {
 	struct anchor_tab_entry *s = NULL;
@@ -53,6 +67,7 @@ void anchor_tab_heard(struct anchor_tab *t, uint16_t addr, uint8_t hop,
 		s->ema_x10 += EMA_ALPHA * ((float)level_x10 - s->ema_x10);
 	}
 	s->hop = hop;
+	s->abcn_slot = slot_from_offset(tx_offset_hi32);
 	s->x_mm = x_mm;
 	s->y_mm = y_mm;
 	s->z_mm = z_mm;
@@ -183,4 +198,25 @@ bool anchor_tab_pos_m(const struct anchor_tab *t, uint16_t addr, float *x_m, flo
 		}
 	}
 	return false;
+}
+
+bool anchor_tab_best_slot(const struct anchor_tab *t, uint8_t *slot)
+{
+	const struct anchor_tab_entry *best = NULL;
+
+	if (t == NULL || slot == NULL) {
+		return false;
+	}
+	for (int i = 0; i < ANCHOR_TAB_MAX; i++) {
+		const struct anchor_tab_entry *s = &t->e[i];
+
+		if (s->valid && s->abcn_slot >= 0 && (best == NULL || ema_before(s, best))) {
+			best = s;
+		}
+	}
+	if (best == NULL) {
+		return false;
+	}
+	*slot = (uint8_t)best->abcn_slot;
+	return true;
 }
