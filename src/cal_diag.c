@@ -48,6 +48,7 @@ enum cal_diag_kind { CAL_DIAG_LISTEN, CAL_DIAG_PROBE };
 struct cal_diag_req {
     enum cal_diag_kind kind;
     uint32_t           arg;   /* listen: ms; probe: wire id, 0 = unaddressed */
+    uint16_t           dly;   /* probe: forced total antenna delay, 0 = stored */
 };
 
 K_MSGQ_DEFINE(cal_diag_q, sizeof(struct cal_diag_req), 2, 4);
@@ -181,11 +182,12 @@ static void do_listen(uint32_t ms)
  * re-application entirely (see cal_run_execute()), but this command
  * remains useful for reading back the distance at a specific delay
  * without running a full calibration or touching NVS. */
-static void do_probe(uint32_t param)
+static void do_probe(uint32_t param, uint16_t forced_dly)
 {
     uint8_t buf[RX_BUF_LEN];
-    bool override_delay = (param > 4);
-    uint32_t wire_id = override_delay ? 0 : param;
+    bool override_delay = (param > 4) || forced_dly != 0u;
+    uint32_t wire_id = (param > 4) ? 0 : param;
+    uint16_t total_dly = (param > 4) ? (uint16_t)param : forced_dly;
 
     if (!claim_radio()) {
         twr_log("F busy\n");
@@ -196,7 +198,7 @@ static void do_probe(uint32_t param)
         uint16_t tx, rx;
 
         dwt_forcetrxoff();
-        cal_split_dly((uint16_t)param, &tx, &rx);
+        cal_split_dly(total_dly, &tx, &rx);
         dwt_settxantennadelay(tx);
         dwt_setrxantennadelay(rx);
     }
@@ -273,9 +275,16 @@ static void do_probe(uint32_t param)
     bool    have_dist = false;
     int32_t dist_mm   = 0;
 
-    if (wire_id == 0 && flen >= UWB_WAVE_RESP_RESP_TX_TS_IDX + 4 + FCS_LEN) {
-        uint32_t poll_rx_ts = get_ts_4b(&buf[UWB_WAVE_RESP_POLL_RX_TS_IDX]);
-        uint32_t resp_tx_ts = get_ts_4b(&buf[UWB_WAVE_RESP_RESP_TX_TS_IDX]);
+    /* An addressed (ANCLA) reply carries the anchor id at [10] and both
+     * stamps one byte later; `cal <mm> <id>` uses that frame since
+     * 2026-12-19, so the distance is now reported for it too. */
+    unsigned ts_poll_idx = wire_id ? UWB_WAVE_POS_POLL_RX_TS_IDX : UWB_WAVE_RESP_POLL_RX_TS_IDX;
+    unsigned ts_resp_idx = wire_id ? UWB_WAVE_POS_RESP_TX_TS_IDX : UWB_WAVE_RESP_RESP_TX_TS_IDX;
+
+    if (flen >= ts_resp_idx + 4 + FCS_LEN &&
+        (wire_id == 0 || buf[UWB_WAVE_POS_ANCHOR_ID_IDX] == (uint8_t)wire_id)) {
+        uint32_t poll_rx_ts = get_ts_4b(&buf[ts_poll_idx]);
+        uint32_t resp_tx_ts = get_ts_4b(&buf[ts_resp_idx]);
         double   clock_offset_ratio =
             ((double)dwt_readclockoffset()) / (uint32_t)(1 << 26);
 
@@ -311,7 +320,7 @@ static void cal_diag_fn(void *p1, void *p2, void *p3)
         if (req.kind == CAL_DIAG_LISTEN) {
             do_listen(req.arg);
         } else {
-            do_probe(req.arg);
+            do_probe(req.arg, req.dly);
         }
     }
 }
@@ -363,6 +372,7 @@ void cal_diag_on_rx(const uint8_t *data, uint16_t len)
         }
         req.kind = CAL_DIAG_LISTEN;
         req.arg  = ms;
+        req.dly  = 0;
         if (k_msgq_put(&cal_diag_q, &req, K_NO_WAIT) != 0) {
             twr_log("F busy\n");
         }
@@ -376,18 +386,35 @@ void cal_diag_on_rx(const uint8_t *data, uint16_t len)
             arg++;
         }
         uint32_t id = 0;
+        uint32_t dly = 0;
 
         if (*arg != '\0') {
             /* 1..4 is an anchor id (existing meaning). >4, up to
              * CAL_MAX_TOTAL_DLY, is a TEMPORARY antenna-delay override for
-             * a fresh-claim unaddressed probe -- see do_probe(). */
+             * a fresh-claim unaddressed probe -- see do_probe().
+             * `cal probe <id 1..4> <total>`: addressed probe at a forced total
+             * delay (bench 2026-12-19: find where `cal <mm> <id>` jumps). */
             if (!parse_u32(arg, &id) || id < 1 || id > CAL_MAX_TOTAL_DLY) {
+                twr_log("CAL ERR probe id\n");
+                return;
+            }
+            while (*arg >= '0' && *arg <= '9') {
+                arg++;
+            }
+            if (*arg == ' ') {
+                if (id > 4 || !parse_u32(arg + 1, &dly) || dly < 5u ||
+                    dly > CAL_MAX_TOTAL_DLY) {
+                    twr_log("CAL ERR probe dly\n");
+                    return;
+                }
+            } else if (*arg != '\0') {
                 twr_log("CAL ERR probe id\n");
                 return;
             }
         }
         req.kind = CAL_DIAG_PROBE;
         req.arg  = id;
+        req.dly  = (uint16_t)dly;
         if (k_msgq_put(&cal_diag_q, &req, K_NO_WAIT) != 0) {
             twr_log("F busy\n");
         }

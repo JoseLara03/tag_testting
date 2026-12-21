@@ -22,6 +22,12 @@ target_sources(app PRIVATE
     src/pos_cfg.c
     src/blink_cfg.c
     src/blink_frame.c
+    src/twr_frame.c
+    src/mpoll_core.c
+    src/anchor_tab.c
+    src/sf_sync.c
+    src/dl_rx.c
+    src/resv_due.c
     src/uwb_ss_initiator.c
     src/tag_alert.c
     src/motion.c
@@ -39,6 +45,7 @@ target_sources(app PRIVATE
     src/beacon_track_core.c
     src/beacon_sched_core.c
     src/scan_backoff_core.c
+    src/uwb_dl.c
     src/wdt.c
     drivers/lis2hh12-pid/lis2hh12_reg.c
     platform/port.c
@@ -46,6 +53,11 @@ target_sources(app PRIVATE
     platform/deca_probe_interface.c
     platform/deca_mutex.c
     platform/deca_sleep.c
+)
+
+target_sources_ifdef(CONFIG_TAG_MPOLL_TRACE app PRIVATE
+    src/mpoll_trace_core.c
+    src/rtt_cmd.c
 )
 
 target_sources_ifdef(CONFIG_TAG_CAL_MODE app PRIVATE

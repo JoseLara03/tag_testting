@@ -27,10 +27,19 @@ void tag_alert_cancel(void);
  * repeats are still going out. */
 bool tag_alert_active(void);
 
+/* True while a HELP or CANCEL frame is still owed (HELP or CANCELLING). Feeds
+ * the FSM's alert_pending; tag_alert_active() is false during the CANCEL
+ * repeats, and using it there meant no CANCEL ever went out (bench H7). */
+bool tag_alert_pending(void);
+
 /* Current epoch, for the `help` status command. Valid regardless of whether
  * an alert is currently active -- it is the last epoch raised (or, once
  * cancelled, the epoch that was cancelled), so it never regresses. */
 uint8_t tag_alert_epoch(void);
+
+/* True while the HELP in force is one tag_alert_init() resumed from NVS after a
+ * reset (no press in this boot raised it). `help status` shows it. */
+bool tag_alert_resumed(void);
 
 /* Runner-side: fills *a if a TX is due now. Caller transmits, then calls
  * tag_alert_sent(). short_addr is the runner's current ctx.short_addr

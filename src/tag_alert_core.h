@@ -31,6 +31,32 @@ struct tag_alert_core {
 };
 
 void tag_alert_core_init(struct tag_alert_core *c, uint8_t epoch_from_nvs);
+/* Boot-time resume of a persisted HELP (call right after _init()): HELP at the
+ * stored epoch, due immediately. Deliberately NOT _raise(), which burns a new
+ * epoch -- a tag that browns out mid-emergency must come back with the same
+ * one. */
+void tag_alert_core_resume(struct tag_alert_core *c);
+
+/* ---- NVS record (storage id 3) ----
+ * { epoch; active; crc } -- written only on a state change (raise, or the end
+ * of the bounded CANCEL sequence), never per 10 s repeat. "active" means a HELP
+ * is the tag's current condition, not "the CANCELLING countdown is running": a
+ * reset mid-CANCEL resumes the HELP rather than going quiet before the
+ * gateway has seen the cancel. Pure so the boot decision is host-tested. */
+struct tag_alert_rec {
+    uint8_t  epoch;
+    uint8_t  active;
+    uint16_t crc;     /* low 16 bits of cal_crc32() over epoch and active */
+};
+void tag_alert_rec_encode(struct tag_alert_rec *r, uint8_t epoch, bool active);
+/* What the tag boots with. `len` is what storage_read() returned.
+ *   valid record               -> its epoch, resume = (active == 1)
+ *   full-length, CRC/payload bad -> its epoch kept (a restarted counter would
+ *                                  make the next HELP look older than one the
+ *                                  gateway already latched), resume = false: a
+ *                                  corrupt blob never starts an alert
+ *   anything else (missing, short, long, read error) -> epoch 0, no resume. */
+void tag_alert_rec_decode(const void *buf, int len, uint8_t *epoch, bool *resume);
 /* Returns true if the epoch advanced (caller must persist it). A raise while
  * already in HELP is a no-op returning false -- a second double-press must
  * not burn an epoch or restart the repeat count. */
@@ -43,5 +69,10 @@ bool tag_alert_core_due(struct tag_alert_core *c, uint32_t now_ms,
                         uint8_t *state_out, uint8_t *epoch_out, uint8_t *rep_out);
 /* Call after a successful TX: advances repeat_seq / counts down cancels. */
 void tag_alert_core_sent(struct tag_alert_core *c, uint32_t now_ms);
+
+/* True while a frame is still owed: HELP (repeats forever) or CANCELLING
+ * (until the last of ALERT_CANCEL_REPEATS is sent). This, not "HELP active",
+ * is what makes the runner schedule UWB_ACT_SEND_ALERT. */
+bool tag_alert_core_pending(const struct tag_alert_core *c);
 
 #endif /* TAG_ALERT_CORE_H */

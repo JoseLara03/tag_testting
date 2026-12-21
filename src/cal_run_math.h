@@ -4,6 +4,7 @@
 #include "cal_math.h"
 #include <stdint.h>
 #include <stddef.h>
+#include <stdbool.h>
 
 /* Calibration run parameters. Moved out of uwb_ss_initiator.c, which no
  * longer contains any calibration code -- see
@@ -30,6 +31,12 @@ enum cal_run_verdict cal_run_iteration_result(const int32_t *samples, size_t got
                                                int32_t ref_mm, uint16_t cur_total,
                                                int32_t *out_err, size_t *out_kept,
                                                uint16_t *out_new_total);
+
+/* Parse the argument of `cal ...`: "<mm>" (stock Qorvo responder, the
+ * non-addressed WAVE poll; *id = 0) or "<mm> <id>" (an ANCLA anchor, which
+ * answers only the addressed poll; id = low byte of its short address, 1..255).
+ * mm must be > 0. False on anything else (nothing after <mm> but one id). */
+bool cal_run_parse_cmd(const char *arg, uint32_t *mm, uint8_t *id);
 
 /* Run built-in assertion vectors. Returns the number of failed checks. */
 int cal_run_math_selftest(void);

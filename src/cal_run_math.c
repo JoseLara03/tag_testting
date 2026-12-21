@@ -106,3 +106,43 @@ int cal_run_math_selftest(void)
 
     return fails;
 }
+
+static const char *parse_dec(const char *s, uint32_t *out)
+{
+    uint32_t v = 0;
+
+    if (*s < '0' || *s > '9') {
+        return NULL;
+    }
+    while (*s >= '0' && *s <= '9') {
+        if (v > 100000000u) {
+            return NULL;   /* no overflow; no real distance is this long */
+        }
+        v = v * 10u + (uint32_t)(*s - '0');
+        s++;
+    }
+    *out = v;
+    return s;
+}
+
+bool cal_run_parse_cmd(const char *arg, uint32_t *mm, uint8_t *id)
+{
+    uint32_t v, a = 0;
+    const char *p = parse_dec(arg, &v);
+
+    if (p == NULL || v == 0u) {
+        return false;
+    }
+    if (*p == ' ') {
+        p = parse_dec(p + 1, &a);
+        if (p == NULL || a == 0u || a > 255u) {
+            return false;
+        }
+    }
+    if (*p != '\0') {
+        return false;
+    }
+    *mm = v;
+    *id = (uint8_t)a;
+    return true;
+}

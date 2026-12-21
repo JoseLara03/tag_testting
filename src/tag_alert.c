@@ -15,49 +15,31 @@
 
 #define ALERT_NVS_ID  3
 
-/* { epoch; active; crc } -- written only on a state change (raise, or the
- * completion of the bounded CANCEL sequence), never per 10 s repeat. See
- * design §3 / plan Task 4. "active" means a HELP is the tag's current
- * condition -- NOT "the CANCELLING countdown is still running". That way a
- * reset mid-CANCEL resumes the HELP rather than silently going quiet before
- * the operator has actually seen the cancel take effect on the gateway. */
-struct alert_nvs_record {
-    uint8_t  epoch;
-    uint8_t  active;
-    uint16_t crc;
-};
-
 static struct tag_alert_core core;
+/* The current HELP is the one the tag found in NVS at boot (cleared by any new
+ * raise or cancel): what tells "I left a HELP behind" from a phantom press in
+ * `help status`. */
+static bool                   resumed_at_boot;
 static uint8_t                tag_eui[UWB_FRAME_EUI_LEN];
 K_MUTEX_DEFINE(alert_mtx);
-
-static uint16_t alert_record_crc(const struct alert_nvs_record *r)
-{
-    return (uint16_t)cal_crc32(r, offsetof(struct alert_nvs_record, crc));
-}
 
 /* Caller must hold alert_mtx. */
 static void alert_persist_locked(void)
 {
-    struct alert_nvs_record r;
+    struct tag_alert_rec r;
 
-    r.epoch  = core.epoch;
-    r.active = (core.state == TAG_ALERT_HELP) ? 1u : 0u;
-    r.crc    = alert_record_crc(&r);
+    tag_alert_rec_encode(&r, core.epoch, core.state == TAG_ALERT_HELP);
     storage_write(ALERT_NVS_ID, &r, sizeof(r));
 }
 
 void tag_alert_init(void)
 {
-    struct alert_nvs_record r;
+    struct tag_alert_rec r;
     uint8_t epoch  = 0;
     bool    resume = false;
 
     int got = storage_read(ALERT_NVS_ID, &r, sizeof(r));
-    if (got == (int)sizeof(r) && alert_record_crc(&r) == r.crc) {
-        epoch  = r.epoch;
-        resume = (r.active != 0);
-    }
+    tag_alert_rec_decode(&r, got, &epoch, &resume);
 
     /* Same derivation as main.c's tag EUI (NRF_FICR->DEVICEID), computed here
      * too rather than threading it through every alert API call. */
@@ -70,11 +52,9 @@ void tag_alert_init(void)
         /* Resume the HELP at the persisted epoch -- do NOT call
          * tag_alert_core_raise(), which would burn a new epoch. A tag that
          * browns out mid-emergency must not come back silent. */
-        core.state      = TAG_ALERT_HELP;
-        core.repeat_seq = 0;
-        core.next_tx_ms = 0;   /* due as soon as the runner asks */
-        core.armed      = true;
+        tag_alert_core_resume(&core);
     }
+    resumed_at_boot = resume;
     k_mutex_unlock(&alert_mtx);
 }
 
@@ -83,6 +63,7 @@ void tag_alert_raise(void)
     k_mutex_lock(&alert_mtx, K_FOREVER);
     if (tag_alert_core_raise(&core, k_uptime_get_32())) {
         alert_persist_locked();
+        resumed_at_boot = false;
     }
     k_mutex_unlock(&alert_mtx);
     /* The runner can be parked in a multi-superframe skip, and the alert is
@@ -99,6 +80,7 @@ void tag_alert_cancel(void)
      * *completion* of the cancel sequence (see tag_alert_sent()), so a reset
      * during the bounded CANCEL repeats still resumes as an active HELP. */
     tag_alert_core_cancel(&core, k_uptime_get_32());
+    resumed_at_boot = false;
     k_mutex_unlock(&alert_mtx);
     uwb_net_runner_wake();   /* same reasoning as tag_alert_raise() */
 }
@@ -111,6 +93,26 @@ bool tag_alert_active(void)
     active = (core.state == TAG_ALERT_HELP);
     k_mutex_unlock(&alert_mtx);
     return active;
+}
+
+bool tag_alert_pending(void)
+{
+    bool p;
+
+    k_mutex_lock(&alert_mtx, K_FOREVER);
+    p = tag_alert_core_pending(&core);
+    k_mutex_unlock(&alert_mtx);
+    return p;
+}
+
+bool tag_alert_resumed(void)
+{
+    bool r;
+
+    k_mutex_lock(&alert_mtx, K_FOREVER);
+    r = resumed_at_boot && core.state == TAG_ALERT_HELP;
+    k_mutex_unlock(&alert_mtx);
+    return r;
 }
 
 uint8_t tag_alert_epoch(void)

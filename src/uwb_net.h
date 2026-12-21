@@ -4,6 +4,8 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include <stddef.h>
+#include "uwb_dl.h"
+#include "twr_frame.h"
 
 /* Lifecycle/config constants (contract v2). */
 /* Lease length, superframes. Raised 50 -> 75 on 2026-08-25 to match the
@@ -15,6 +17,32 @@
 #define UWB_NET_MISS_MAX        3    /* M: consecutive beacon misses -> lost */
 #define UWB_NET_JOIN_RETRY_MAX  4    /* N: join attempts -> back to scan */
 #define UWB_NET_MIN_ANCHORS     3    /* need >=3 for a 2D fix */
+
+/* Superframes a TWR-cell tag listens for a GRANT relayed through the anchors
+ * after a JOIN whose direct GRANT window came back empty, before it JOINs again
+ * (plan 4 D9, rulings R5/B6/R4). ABCN_PHASES (4) + 1: the gateway repeats a
+ * downlink element for >= 5 superframes and a leaf anchor with a phase sends
+ * its ABCN one superframe in four, so a shorter window can miss every copy.
+ * The same window follows a pinned tag's KEEPALIVE (its CONFIG comes the same
+ * way). These superframes do NOT count against UWB_NET_JOIN_RETRY_MAX: that
+ * still bounds JOIN attempts, and each attempt gets its whole window. */
+#define UWB_NET_RELAY_GRANT_WAIT_SF  5u
+
+/* Seat-loss detector of a pinned tag (controller ruling on Task 12 I1). The
+ * gap clock is off while pinned and lease_age() never forces anything, so
+ * without this a pinned tag whose seat the gateway expired (and maybe pinned to
+ * another relayed tag) polls forever in a slot that is no longer its own. The
+ * gateway pushes ONE GRANT refresh (same pinned slot, along the tag's route)
+ * per KEEPALIVE event from a live pinned seat, and none for a seat that is
+ * gone. The tag counts the KEEPALIVE listen windows that close with no refresh
+ * seen; at this many in a row it drops the pin and JOINs again. A refresh, or
+ * any GRANT taken in JOINING, clears the count. Worst-case detection: 3
+ * KEEPALIVEs plus the last window (~3 x LEASE_SF/2 superframes). */
+#define UWB_NET_PIN_KA_MISS_MAX  3u
+
+/* Fixes between two TWR_POS_F_INFO flags when nothing else asks for one
+ * (ruling B1, uwb_net_pos_info_due()). */
+#define UWB_POS_INFO_EVERY  25u
 
 /* Superframes without appearing in the beacon's slot map after which the seat
  * is presumed gone.
@@ -77,8 +105,13 @@
  * assigns airtime by seat_id identity instead, and a v3 tag would otherwise
  * have no way to notice that reinterpretation. Same flag-day consequence as
  * the 2 -> 3 bump: this firmware is deaf in SCAN against a v3 (pre-Task-4B)
- * gateway from this point on, and both firmwares must be reflashed together. */
-#define UWB_NET_PROTO_VER       5
+ * gateway from this point on, and both firmwares must be reflashed together.
+ *
+ * Bumped 5 -> 6 for the tag downlink config: KEEPALIVE is 15 bytes (applied
+ * periods + act_seq) and the gateway may answer it with CONFIG_SET (0xEC).
+ *
+ * Bumped 6 -> 7 for the multi-hop TWR MAC (ABCN 0xF1, src/twr_frame): flag day. */
+#define UWB_NET_PROTO_VER       7
 
 typedef enum { UWB_TIER_IDLE = 0, UWB_TIER_SLOW = 1, UWB_TIER_FAST = 2 } uwb_tier_t;
 #define UWB_TIER_COUNT  3
@@ -174,6 +207,15 @@ uint16_t uwb_net_tier_listen_skip(uwb_tier_t tier);
  * the tag moves least and matters most. */
 #define UWB_NET_REDISCOVER_INTERVAL_MS  60000u
 
+/* Rounds (consecutive discovery superframes) in one discovery event: a full
+ * ABCN phase cycle, ANCHOR_TAB_ABCN_PHASES (BUILD_ASSERT in the runner). An
+ * anchor assigned a phase sends its ABCN in one superframe of four; a
+ * one-superframe rediscovery every 60 s (~300 superframes, a multiple of four)
+ * keeps landing on the same phase and never hears it (bench 2026-12-18, H5:
+ * six silent rounds in a row, eviction at eight). Four rounds give every
+ * phased anchor one turn per event. */
+#define UWB_NET_DISCOVER_ROUNDS  4u
+
 /* Whether a participation must re-run discovery instead of sweeping, plus the
  * state that decision reads.
  *
@@ -191,8 +233,9 @@ uint16_t uwb_net_tier_listen_skip(uwb_tier_t tier);
  * compares n_anchors against: a private copy of "3" here is what let the gate
  * and the FSM disagree about whether the tag was making progress. */
 struct uwb_sweep_gate {
-    uint32_t last_discover_ms;
+    uint32_t last_discover_ms;  /* end of the last complete discovery event */
     uint8_t  last_sweep_n;
+    uint8_t  event_rounds;      /* rounds done in the event in progress, 0 = none */
     bool     ever_discovered;
 };
 
@@ -204,8 +247,9 @@ bool uwb_sweep_gate_rediscover_due(const struct uwb_sweep_gate *g,
                                    uint32_t now_ms);
 
 /* Record a discovery round that found n_found anchors. Refreshing the count
- * here is what keeps the gate from latching: a round that finds enough anchors
- * must let the very next participation sweep again. */
+ * here is what keeps the gate from latching: an event whose rounds find enough
+ * anchors must let the participation after it sweep again. The gate stays due
+ * until UWB_NET_DISCOVER_ROUNDS rounds complete the event. */
 void uwb_sweep_gate_discovered(struct uwb_sweep_gate *g, uint32_t now_ms,
                                uint8_t n_found);
 
@@ -223,11 +267,13 @@ void uwb_net_get_tier_params(uwb_tier_t t, struct uwb_tier_params *out);
 /* Restore the compiled-in defaults (`pwr tier def`). */
 void uwb_net_reset_tier_params(void);
 
+
 /* Tier hysteresis (design §6.2). The LIS2HH12's own ACT_DUR gives a ~5 s
  * inactivity window, but the *activity* edge is immediate, so without this a
  * person shifting in a chair flaps the tag into FAST and back. */
-#define UWB_TIER_HOLD_FAST_MS  30000u
-#define UWB_TIER_HOLD_SLOW_MS  60000u
+/* Two states, not three tiers (spec §3): MOVING = UWB_TIER_FAST, STATIC =
+ * UWB_TIER_IDLE; UWB_TIER_SLOW is never emitted. Still for this long -> STATIC. */
+#define UWB_STATIC_HOLD_MS  30000u
 typedef enum { UWB_ST_SCAN = 0, UWB_ST_JOINING, UWB_ST_DISCOVER, UWB_ST_RANGING } uwb_net_state_t;
 
 typedef enum {
@@ -237,7 +283,8 @@ typedef enum {
     UWB_EV_GRANT_MISS,   /* CAP window elapsed, no grant */
     UWB_EV_DISCOVERED,   /* discovery sweep completed */
     UWB_EV_SWEPT,        /* a ranging sweep completed */
-    UWB_EV_MOTION        /* motion module reports a tier request */
+    UWB_EV_MOTION,       /* motion module reports a tier request */
+    UWB_EV_CONFIG        /* a valid CONFIG_SET for us was received (confirms the lease) */
 } uwb_ev_kind_t;
 
 struct uwb_net_event {
@@ -252,12 +299,32 @@ struct uwb_net_event {
     uint8_t  g_slot;
     uint8_t  g_tier;
     uint16_t g_lease;
+    /* GRANT relayed through the anchors (an ABCN/GDL downlink block, plan 4):
+     * g_short_addr and g_lease as above; g_slot and g_tier are unused (the
+     * relayed GRANT carries neither, R13). The reservation is the slot the
+     * gateway pinned for us (twr_resv: slot_a, phase, period_sf). Taken in
+     * JOINING it confirms the JOIN; in DISCOVER/RANGING, for a pinned tag
+     * with the same short address, it is the gateway's per-KEEPALIVE refresh
+     * (UWB_NET_PIN_KA_MISS_MAX) and changes nothing but the reservation. */
+    bool     relay_grant;
+    /* CONFIG relayed through the anchors for our short address (final review
+     * I1): kind UWB_EV_CONFIG with relay_cfg set and the reservation below.
+     * The gateway sends a pinned tag EITHER its pending CONFIG OR the GRANT
+     * refresh per KEEPALIVE (the two do not fit one DL block at >= 2 hops),
+     * so for a pinned tag it counts as the refresh when it carries a valid
+     * reservation (the gateway only sends one to a live pinned seat). */
+    bool     relay_cfg;
+    uint8_t  resv_slot;
+    uint8_t  resv_slot_b;     /* plan 5: the 10 Hz second slot, 0xFF none (0 in a zeroed event: none) */
+    uint16_t resv_period_sf;
+    uint16_t resv_phase;
     /* DISCOVERED / SWEPT */
     uint8_t  n_anchors;
     /* MOTION */
     uint8_t  req_tier;
-    /* Set by the caller every superframe from tag_alert_active()-equivalent
-     * state: true whenever the tag has a HELP/CANCEL frame it wants sent.
+    /* Set by the caller every superframe from tag_alert_pending() (NOT
+     * tag_alert_active(), false while CANCELLING): true whenever the tag has a
+     * HELP/CANCEL frame it wants sent.
      * See UWB_ACT_SEND_ALERT's emission rule below. */
     bool     alert_pending;
 };
@@ -356,17 +423,148 @@ struct uwb_net_ctx {
     uwb_tier_t filt_tier;
     uint32_t  last_active_ms;   /* last activity edge */
     uint32_t  tier_since_ms;    /* when filt_tier was entered */
+    /* Downlink config (RAM only). Set by uwb_net_init(), kept across SCAN /
+     * re-JOIN: it is the gateway-provisioned period, not seat state. */
+    struct uwb_dl dl;
+    /* ---- plan 4: relayed join and pinned slot ----
+     * pinned: the seat came from a relayed GRANT carrying a fixed reservation
+     * (the gateway's gw_core_pin_slot(): the slot left the beacon rotation).
+     * Such a tag is typically synced by ABCNs only and never appears in a slot
+     * map, so EVERY in_map gate treats its reservation as the schedule
+     * (tx_slot = resv slot, the UWB_NET_SCHED_GAP_MAX clock does not run).
+     * Cleared by any entry to SCAN and by a direct GRANT. Consequence: a pinned
+     * tag has no in-band seat-loss detector (the gap clock was the only one);
+     * it relies on beacon loss / a rejoin. */
+    bool      pinned;
+    /* Plan 5: a TWR seat the gateway granted directly (802.15.4z GRANT) still waits for its
+     * reservation (DL GRANT through the GDL, or a CONFIG): until it arrives the tag follows the
+     * beacon slot map (the gateway fills it from the reservation). Listens for the DL after the
+     * GRANT and after each KEEPALIVE; cleared when pinned or on SCAN. */
+    bool      resv_seek;
+    uint8_t   resv_slot_b;      /* second slot of a 10 Hz reservation, 0xFF = none */
+    uint16_t  lease_len;        /* lease granted (>= 3 x the static period in a TWR cell), 0 = default */
+    uint16_t  resv_period_sf;   /* >= 1 */
+    uint16_t  resv_phase;
+    /* JOINING in a TWR cell: waiting for a relayed GRANT for the JOIN sent in
+     * superframe join_fc (UWB_NET_RELAY_GRANT_WAIT_SF). */
+    bool      join_wait;
+    uint32_t  join_fc;
+    /* Pinned tag: listen to the ABCN region for its CONFIG until this frame
+     * counter (exclusive of later ones); set on each KEEPALIVE. */
+    bool      dl_listen;
+    uint32_t  dl_until_fc;
+    /* UWB_NET_PIN_KA_MISS_MAX: KEEPALIVE windows closed in a row without a
+     * GRANT refresh, and whether the window open now has seen one. */
+    uint8_t   pin_ka_miss;
+    bool      pin_refresh_seen;
+    /* uwb_net_pos_info_due() state: the answered-anchor set of the last INFO
+     * fix and the fixes since; info_valid false = the next fix asks. */
+    bool      info_valid;
+    uint8_t   info_n;
+    uint16_t  info_set[4];
+    uint16_t  info_since;
 };
 
 void     uwb_net_init(struct uwb_net_ctx *c, const uint8_t eui[8]);
 uint32_t uwb_net_handle(struct uwb_net_ctx *c, const struct uwb_net_event *ev);
 
+/* Whether the NEXT superframe is a downlink-listen superframe: the runner must
+ * then keep receiving over the WHOLE ABCN region, every ABCN slot plus the GDL
+ * slot (like discovery, ruling R5), and feed the DL blocks to dl_rx_scan().
+ * Decided before the sync RX, like the discovery decision, hence a pure read of
+ * the context rather than an action bit. True:
+ *  - in JOINING in a TWR cell (the relayed GRANT for an earlier JOIN may come
+ *    in any of these superframes, also the one that sends the next JOIN);
+ *  - for a pinned tag in the UWB_NET_RELAY_GRANT_WAIT_SF superframes after a
+ *    KEEPALIVE (its CONFIG). Never in a BLINK cell. */
+bool     uwb_net_dl_listen_due(const struct uwb_net_ctx *c);
+
+/* Superframes left in the downlink wait in force (`dl` command): the relayed
+ * GRANT wait of a JOINING tag, or a pinned tag's KEEPALIVE window; 0 when none
+ * is open. Pure read; 0 for NULL. */
+uint32_t uwb_net_dl_wait_sf(const struct uwb_net_ctx *c);
+
+/* CAP mini-slot TX timing (Task 13 review I1). A CAP frame (JOIN, KEEPALIVE,
+ * ALERT) is sent at the ABSOLUTE instant cap_start + minislot * mini-slot, never
+ * relative to "now": a relative delay after a late start shifts every mini-slot
+ * by the overrun, and mini-slot 3 then spills into CFP slot 0 (another tag's
+ * multi-poll). A frame whose instant has already passed by more than this slack
+ * is NOT sent this superframe (it retries in the next CAP). 1 ms: a mini-slot
+ * is 2 ms (T_MINISLOT_MS, ~1.5 ms of it usable) and the longest CAP frame
+ * (ALERT, 34 B) is ~0.6 ms at PLEN_256/850k, so up to 1 ms late (the ms clock
+ * truncates, so "1" is < 2 ms real) still ends inside its own mini-slot. */
+#define UWB_CAP_TX_SLACK_MS  1u
+
+/* Whether a CAP frame due at slot_ms may still go out at now_ms (both on the
+ * same monotonic ms clock, wrap-safe): true when now is not later than slot_ms
+ * by more than UWB_CAP_TX_SLACK_MS (early is fine: the caller sleeps to the
+ * instant first). Pure. */
+bool     uwb_net_cap_tx_due(uint32_t now_ms, uint32_t slot_ms);
+
+/* A KEEPALIVE the FSM asked for was NOT transmitted (its CAP instant had
+ * passed, uwb_net_cap_tx_due()): undo the optimistic renewal so the next beacon
+ * asks again, and close a pinned tag's downlink window without counting it as a
+ * window with no refresh (the gateway never got a KEEPALIVE to refresh). In a
+ * BLINK cell the unsent KEEPALIVE is also given back to blink_ka_cycles: only
+ * a renewal that went on air counts toward UWB_NET_BLINK_KA_CYCLES_MAX. Pure. */
+void     uwb_net_keepalive_unsent(struct uwb_net_ctx *c);
+
+/* Ruling B1: whether the fix about to be published with the answered anchors
+ * anchors[0..n-1] must carry TWR_POS_F_INFO (so the reporting anchor sends a
+ * TAGINFO and the gateway learns n_anchors). True on the first fix after a
+ * (re)join, when the answered set changed (order-insensitive), and on the
+ * UWB_POS_INFO_EVERY-th fix since the last INFO. Updates the state: call once
+ * per published fix. n is capped at 4. False for NULL. */
+bool     uwb_net_pos_info_due(struct uwb_net_ctx *c, const uint16_t *anchors, uint8_t n);
+
+/* Ceiling on the STATIC (UWB_TIER_IDLE) listen_skip in a TWR cell, hardening
+ * plan T6. A still tag waking every 25 superframes renewed its seat with little
+ * margin (bench 2026-12-18: RESCAN seat, AB 0 0, `pwr fast on` as the
+ * workaround). The gateway names a still tag every UWB_NET_PERIOD_IDLE (25)
+ * superframes at a fixed phase (ANCLA gw_core.c), so the cap MUST divide 25 (a
+ * cap of 10 wakes at N+10, N+20, N+30 and meets a naming only every 50, and any
+ * phase slip then means never): 5 = UWB_NET_PERIOD_SLOW, the tag listens every
+ * ~1 s while still. If a wake finds the naming overdue (>= 25 superframes since
+ * the last named one) uwb_net_effective_skip() returns 1 until named, which
+ * realigns the phase. Interim: plan 5 replaces it. A BLINK cell is not touched
+ * (its period comes from the gateway's CONFIG_SET, see uwb_dl_listen_skip()). */
+#define UWB_TWR_STATIC_SKIP_CAP  UWB_NET_PERIOD_SLOW
+_Static_assert(UWB_NET_PERIOD_IDLE % UWB_TWR_STATIC_SKIP_CAP == 0u,
+               "the static skip cap must divide the gateway's naming period");
+
+/* The listen_skip the runner uses for tier `t` in the cell `c` is in: the tier
+ * table's value with UWB_LISTEN_SKIP_CAP applied (uwb_net_get_tier_params())
+ * and, when the cell is TWR (!c->blink_mode) and t is UWB_TIER_IDLE, also
+ * UWB_TWR_STATIC_SKIP_CAP (or 1 while a naming is overdue). Pure.
+ *
+ * Where the tag learns the cell mode: ctx.blink_mode is the tag's own
+ * persisted `blink on|off` setting, refreshed from blink_cfg every superframe
+ * (a tag in TWR mode belongs in a TWR cell by deployment, `anchor cell twr` on
+ * the gateway); it is NOT read from the beacon. It is valid from boot, so
+ * before the first beacon the cap already applies (the safe case).
+ *
+ * Plan 4: 1 while uwb_net_dl_listen_due() (a downlink window needs consecutive
+ * superframes). A pinned tag never sees a naming, so its gap clock is held on
+ * every beacon and the overdue realign never fires for it. */
+uint16_t uwb_net_effective_skip(const struct uwb_net_ctx *c, uwb_tier_t t);
+
+/* Plan 5: the reservation a pinned tag follows, as the codec struct (slot_a = tx_slot, slot_b,
+ * phase, period_sf). Not meaningful unless c->pinned. */
+void     uwb_net_resv(const struct uwb_net_ctx *c, struct twr_resv *r);
+
+/* Plan 5: the SECOND slot to sweep in this superframe (10 Hz), or 0xFF: a pinned tag with a valid
+ * slot_b that is MOVING (tier FAST). STATIC reuses slot_a only. Pure. */
+uint8_t  uwb_net_second_slot(const struct uwb_net_ctx *c);
+
+/* Lease the tag renews against: the granted lease, else UWB_NET_LEASE_SF. */
+uint16_t uwb_net_lease_len(const struct uwb_net_ctx *c);
+
 /* Motion state -> the tier the runner should actually use. Call once per
  * superframe with the raw INT1-derived motion state and a monotonic ms clock;
- * `moving` true is an activity edge and always returns FAST immediately. The
- * demotions are held: FAST -> SLOW only once UWB_TIER_HOLD_FAST_MS has passed
- * since the last activity edge, and SLOW -> IDLE only after a further
- * UWB_TIER_HOLD_SLOW_MS of continued stillness. Wrap-safe in now_ms. */
+ * `moving` true is an activity edge and always returns FAST (MOVING)
+ * immediately. The demotion is held: FAST -> IDLE (STATIC) only once
+ * UWB_STATIC_HOLD_MS has passed since the last activity edge. Never returns
+ * SLOW. Wrap-safe in now_ms. */
 uwb_tier_t uwb_net_tier_filter(struct uwb_net_ctx *c, bool moving, uint32_t now_ms);
 
 #endif /* UWB_NET_H */

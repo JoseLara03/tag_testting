@@ -1,5 +1,6 @@
 #include "tag_alert_core.h"
 #include <stdio.h>
+#include <string.h>
 
 static int g_fail = 0;
 #define CHECK(c) do { if(!(c)){ printf("FAIL %s:%d %s\n",__FILE__,__LINE__,#c); g_fail++; } } while(0)
@@ -87,6 +88,31 @@ static void test_cancel_keeps_epoch_and_stops_after_n(void)
     CHECK(tag_alert_core_due(&c, now, &st, &ep, &rep) == false);
 }
 
+/* Bench 2026-12-18 (H7): the runner fed the FSM's alert_pending from
+ * tag_alert_active(), which is false while CANCELLING, so no CANCEL frame was
+ * ever sent, the core never reached OFF, the NVS record stayed active and every
+ * reboot resumed the cancelled HELP. "A frame is still owed" is its own
+ * predicate: HELP or CANCELLING, until the last CANCEL is sent. */
+static void test_pending_covers_cancelling(void)
+{
+    struct tag_alert_core c;
+    uint32_t now = 0;
+
+    tag_alert_core_init(&c, 0);
+    CHECK(!tag_alert_core_pending(&c));
+    tag_alert_core_raise(&c, now);
+    CHECK(tag_alert_core_pending(&c));
+    tag_alert_core_cancel(&c, now);
+    for (unsigned i = 0; i < ALERT_CANCEL_REPEATS; i++) {
+        CHECK(tag_alert_core_pending(&c));   /* a CANCEL is still owed */
+        CHECK(tag_alert_core_due(&c, now, NULL, NULL, NULL));
+        tag_alert_core_sent(&c, now);
+        now += ALERT_REPEAT_MS;
+    }
+    CHECK(c.state == TAG_ALERT_OFF);
+    CHECK(!tag_alert_core_pending(&c));
+}
+
 static void test_cancel_from_off_is_noop(void)
 {
     struct tag_alert_core c;
@@ -140,6 +166,87 @@ static void test_now_ms_wrap(void)
     CHECK(tag_alert_core_due(&c, deadline, &st, &ep, &rep) == true);
 }
 
+/* ---- hardening T7: the NVS record (id 3) the tag boots from ---- */
+
+static void test_record_roundtrip(void)
+{
+    struct tag_alert_rec r;
+    uint8_t epoch = 99;
+    bool resume = false;
+
+    CHECK(sizeof(r) == 4);   /* the on-flash layout: no padding */
+    tag_alert_rec_encode(&r, 7, true);
+    tag_alert_rec_decode(&r, (int)sizeof(r), &epoch, &resume);
+    CHECK(epoch == 7 && resume == true);
+    tag_alert_rec_encode(&r, 200, false);
+    tag_alert_rec_decode(&r, (int)sizeof(r), &epoch, &resume);
+    CHECK(epoch == 200 && resume == false);
+}
+
+/* A record that fails its CRC must never start a HELP at boot, and must not
+ * throw the epoch away either: a restarted epoch counter would make the next
+ * HELP look older than one the gateway already latched. */
+static void test_corrupt_blob_loads_inactive(void)
+{
+    struct tag_alert_rec r;
+    uint8_t epoch = 0;
+    bool resume = true;
+
+    tag_alert_rec_encode(&r, 42, true);
+    r.crc ^= 0x0100u;                                  /* bad CRC, active=1 */
+    tag_alert_rec_decode(&r, (int)sizeof(r), &epoch, &resume);
+    CHECK(resume == false);
+    CHECK(epoch == 42);
+
+    tag_alert_rec_encode(&r, 42, true);
+    r.active = 2;                                      /* a flipped payload bit */
+    tag_alert_rec_decode(&r, (int)sizeof(r), &epoch, &resume);
+    CHECK(resume == false && epoch == 42);
+
+    /* Erased flash (all 0xFF) is not a valid record. */
+    memset(&r, 0xFF, sizeof(r));
+    resume = true;
+    tag_alert_rec_decode(&r, (int)sizeof(r), &epoch, &resume);
+    CHECK(resume == false);
+}
+
+static void test_missing_or_short_record_is_inactive(void)
+{
+    struct tag_alert_rec r;
+    uint8_t epoch = 9;
+    bool resume = true;
+
+    tag_alert_rec_encode(&r, 5, true);
+    tag_alert_rec_decode(&r, 0, &epoch, &resume);          /* nothing stored */
+    CHECK(resume == false && epoch == 0);
+    resume = true;
+    tag_alert_rec_decode(&r, -2, &epoch, &resume);         /* storage_read error */
+    CHECK(resume == false && epoch == 0);
+    resume = true;
+    tag_alert_rec_decode(&r, 3, &epoch, &resume);          /* short: unusable */
+    CHECK(resume == false && epoch == 0);
+    resume = true;
+    tag_alert_rec_decode(&r, (int)sizeof(r) + 4, &epoch, &resume);   /* too long */
+    CHECK(resume == false && epoch == 0);
+}
+
+/* The state machine after a resume: HELP at the stored epoch, due at once, and
+ * the next raise does not burn an epoch. A cancel then ends it. */
+static void test_resume_then_cancel(void)
+{
+    struct tag_alert_core c;
+
+    tag_alert_core_init(&c, 42);
+    tag_alert_core_resume(&c);
+    CHECK(c.state == TAG_ALERT_HELP && c.epoch == 42 && c.armed);
+    uint8_t st, ep, rep;
+    CHECK(tag_alert_core_due(&c, 0, &st, &ep, &rep));
+    CHECK(st == UWB_ALERT_STATE_HELP && ep == 42);
+    CHECK(tag_alert_core_raise(&c, 10) == false);          /* already HELP */
+    tag_alert_core_cancel(&c, 20);
+    CHECK(c.state == TAG_ALERT_CANCELLING && c.epoch == 42);
+}
+
 int main(void)
 {
     test_raise_advances_epoch_once();
@@ -147,8 +254,13 @@ int main(void)
     test_help_repeats_forever();
     test_cancel_keeps_epoch_and_stops_after_n();
     test_cancel_from_off_is_noop();
+    test_pending_covers_cancelling();
     test_raise_during_cancelling_starts_new_epoch();
     test_now_ms_wrap();
+    test_record_roundtrip();
+    test_corrupt_blob_loads_inactive();
+    test_missing_or_short_record_is_inactive();
+    test_resume_then_cancel();
     printf(g_fail ? "FAILED %d\n" : "OK\n", g_fail);
     return g_fail ? 1 : 0;
 }
