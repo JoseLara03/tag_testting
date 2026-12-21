@@ -5,6 +5,19 @@
 
 #define CONFIG_OPTION CONFIG_OPTION_07
 
+/* PHR mode of every frame (TWR plan 4 D3): the DW proprietary extended PHR
+ * (<= 1023 B) unless CONFIG_TAG_UWB_PHR_EXT=n. A PHY property, so it must match
+ * the anchors (ANCLA src/uwb_phy.h, CONFIG_ANCLA_UWB_PHR_EXT). config_options
+ * is the only dwt_configure() input in this firmware (uwb_init(), both images);
+ * dw_wake() restores it from AON. */
+#ifdef CONFIG_TAG_UWB_PHR_EXT
+#define TAG_UWB_PHRMODE DWT_PHRMODE_EXT
+#define TAG_UWB_PHR_EXT 1
+#else
+#define TAG_UWB_PHRMODE DWT_PHRMODE_STD
+#define TAG_UWB_PHR_EXT 0
+#endif
+
 /* Factory-reference antenna delay (device time units), split equally between
  * TX and RX. This is ONLY the seed/fallback used by the calibration routine on
  * an uncalibrated unit — the active value is now per-unit and stored in NVS by

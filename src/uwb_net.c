@@ -210,6 +210,8 @@ static void to_scan(struct uwb_net_ctx *c)
     c->pinned    = false;
     c->join_wait = false;
     c->dl_listen = false;
+    c->pin_ka_miss      = 0;
+    c->pin_refresh_seen = false;
 }
 
 /* Whether this beacon schedules us, latching the slot when it does. The ONE
@@ -241,9 +243,60 @@ static bool take_schedule(struct uwb_net_ctx *c, const struct uwb_net_event *ev)
 static void note_keepalive(struct uwb_net_ctx *c)
 {
     if (c->pinned && !c->blink_mode) {
-        c->dl_listen   = true;
-        c->dl_until_fc = c->frame_counter + UWB_NET_RELAY_GRANT_WAIT_SF;
+        /* A window still open (a KEEPALIVE less than WAIT_SF after the last
+         * one) is accounted now, so it is not lost when this one replaces it. */
+        if (c->dl_listen && !c->pin_refresh_seen) {
+            c->pin_ka_miss++;
+        }
+        c->dl_listen        = true;
+        c->dl_until_fc      = c->frame_counter + UWB_NET_RELAY_GRANT_WAIT_SF;
+        c->pin_refresh_seen = false;
     }
+}
+
+/* Close a pinned tag's KEEPALIVE window once the beacon of a superframe past
+ * it arrives (every refresh heard inside it has been fed by then, whatever
+ * order the runner feeds a superframe's DL and its beacon in). True when the
+ * UWB_NET_PIN_KA_MISS_MAX-th window in a row closed with no refresh: the pin
+ * is dropped and the tag is JOINING again (the caller sends the JOIN). Must run
+ * after c->frame_counter took this beacon's. */
+static bool pin_window_close(struct uwb_net_ctx *c)
+{
+    if (!c->pinned || !c->dl_listen ||
+        (int32_t)(c->frame_counter - c->dl_until_fc) <= 0) {
+        return false;
+    }
+    c->dl_listen = false;
+    if (c->pin_refresh_seen) {
+        c->pin_ka_miss = 0;
+        return false;
+    }
+    if (++c->pin_ka_miss < UWB_NET_PIN_KA_MISS_MAX) {
+        return false;
+    }
+    c->pinned           = false;
+    c->pin_ka_miss      = 0;
+    c->pin_refresh_seen = false;
+    c->join_wait        = false;
+    c->join_retries     = 0;
+    c->state            = UWB_ST_JOINING;
+    return true;
+}
+
+uint32_t uwb_net_dl_wait_sf(const struct uwb_net_ctx *c)
+{
+    if (c == NULL) {
+        return 0u;
+    }
+    if (c->state == UWB_ST_JOINING && c->join_wait) {
+        uint32_t el = c->frame_counter - c->join_fc;
+
+        return el < UWB_NET_RELAY_GRANT_WAIT_SF ? UWB_NET_RELAY_GRANT_WAIT_SF - el : 0u;
+    }
+    if (c->pinned && c->dl_listen && (int32_t)(c->dl_until_fc - c->frame_counter) > 0) {
+        return c->dl_until_fc - c->frame_counter;
+    }
+    return 0u;
 }
 
 bool uwb_net_dl_listen_due(const struct uwb_net_ctx *c)
@@ -378,6 +431,25 @@ static uint32_t uwb_net_handle_core(struct uwb_net_ctx *c, const struct uwb_net_
         return UWB_ACT_NONE;
     }
 
+    /* A relayed GRANT to a seated, pinned tag: the gateway's refresh, one per
+     * KEEPALIVE event while the pinned seat is live (UWB_NET_PIN_KA_MISS_MAX).
+     * Ours only with our short address; the reservation it carries is the
+     * gateway's pin and is followed (it is the same slot in practice). Any
+     * other GRANT outside JOINING is ignored, as before. */
+    if (ev->kind == UWB_EV_GRANT &&
+        (c->state == UWB_ST_DISCOVER || c->state == UWB_ST_RANGING)) {
+        if (ev->relay_grant && c->pinned && !c->blink_mode &&
+            ev->g_short_addr == c->short_addr &&
+            ev->resv_slot < UWB_FRAME_N_CFP && ev->resv_period_sf != 0u) {
+            c->tx_slot          = ev->resv_slot;
+            c->resv_period_sf   = ev->resv_period_sf;
+            c->resv_phase       = ev->resv_phase;
+            c->pin_refresh_seen = true;
+            c->pin_ka_miss      = 0;
+        }
+        return UWB_ACT_NONE;
+    }
+
     switch (c->state) {
     case UWB_ST_SCAN:
         if (ev->kind == UWB_EV_BEACON && ev->proto_ver == UWB_NET_PROTO_VER) {
@@ -424,6 +496,8 @@ static uint32_t uwb_net_handle_core(struct uwb_net_ctx *c, const struct uwb_net_
             c->lease_remaining = ev->g_lease;
             c->join_wait       = false;
             c->dl_listen       = false;
+            c->pin_ka_miss     = 0;       /* any GRANT: a fresh seat */
+            c->pin_refresh_seen = false;
             c->info_valid      = false;   /* first fix after (re)join: INFO */
             c->miss_count      = 0;
             /* Start the unscheduled-gap clock now. Left at 0 it would already
@@ -515,6 +589,9 @@ static uint32_t uwb_net_handle_core(struct uwb_net_ctx *c, const struct uwb_net_
                 to_scan(c);
                 return UWB_ACT_TO_SCAN;
             }
+            if (pin_window_close(c)) {
+                return UWB_ACT_SEND_JOIN;   /* the pinned seat is presumed gone */
+            }
 
             /* The seat's lease ages every superframe on the gateway, including
              * while we are still discovering.  Renew it here too — otherwise a
@@ -593,6 +670,9 @@ static uint32_t uwb_net_handle_core(struct uwb_net_ctx *c, const struct uwb_net_
                 UWB_NET_SCHED_GAP_MAX) {
                 to_scan(c);
                 return UWB_ACT_TO_SCAN;
+            }
+            if (pin_window_close(c)) {
+                return UWB_ACT_SEND_JOIN;   /* the pinned seat is presumed gone */
             }
 
             uint32_t act = 0;

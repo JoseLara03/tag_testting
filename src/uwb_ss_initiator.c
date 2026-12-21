@@ -770,7 +770,8 @@ void position_publish7(const struct pos_result *pos, const uint16_t used[MPOLL_M
     memset(&p, 0, sizeof(p));
     p.fix_cnt  = pos7_fix_cnt++;
     p.batt     = batt_soc_cached();
-    p.flags    = flags & (TWR_POS_F_MOVING | TWR_POS_F_ALERT);
+    /* INFO passes (ruling B1): the reporter then forwards a TAGINFO. */
+    p.flags    = flags & (TWR_POS_F_MOVING | TWR_POS_F_ALERT | TWR_POS_F_INFO);
     p.moving_p = (uint16_t)(dl->moving_sf * 2u);   /* 100 ms units */
     p.static_p = (uint16_t)(dl->static_sf * 2u);
     p.act_seq  = dl->act_seq;

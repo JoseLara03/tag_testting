@@ -27,6 +27,18 @@
  * still bounds JOIN attempts, and each attempt gets its whole window. */
 #define UWB_NET_RELAY_GRANT_WAIT_SF  5u
 
+/* Seat-loss detector of a pinned tag (controller ruling on Task 12 I1). The
+ * gap clock is off while pinned and lease_age() never forces anything, so
+ * without this a pinned tag whose seat the gateway expired (and maybe pinned to
+ * another relayed tag) polls forever in a slot that is no longer its own. The
+ * gateway pushes ONE GRANT refresh (same pinned slot, along the tag's route)
+ * per KEEPALIVE event from a live pinned seat, and none for a seat that is
+ * gone. The tag counts the KEEPALIVE listen windows that close with no refresh
+ * seen; at this many in a row it drops the pin and JOINs again. A refresh, or
+ * any GRANT taken in JOINING, clears the count. Worst-case detection: 3
+ * KEEPALIVEs plus the last window (~3 x LEASE_SF/2 superframes). */
+#define UWB_NET_PIN_KA_MISS_MAX  3u
+
 /* Fixes between two TWR_POS_F_INFO flags when nothing else asks for one
  * (ruling B1, uwb_net_pos_info_due()). */
 #define UWB_POS_INFO_EVERY  25u
@@ -289,7 +301,10 @@ struct uwb_net_event {
     /* GRANT relayed through the anchors (an ABCN/GDL downlink block, plan 4):
      * g_short_addr and g_lease as above; g_slot and g_tier are unused (the
      * relayed GRANT carries neither, R13). The reservation is the slot the
-     * gateway pinned for us (twr_resv: slot_a, phase, period_sf). */
+     * gateway pinned for us (twr_resv: slot_a, phase, period_sf). Taken in
+     * JOINING it confirms the JOIN; in DISCOVER/RANGING, for a pinned tag
+     * with the same short address, it is the gateway's per-KEEPALIVE refresh
+     * (UWB_NET_PIN_KA_MISS_MAX) and changes nothing but the reservation. */
     bool     relay_grant;
     uint8_t  resv_slot;
     uint16_t resv_period_sf;
@@ -422,6 +437,10 @@ struct uwb_net_ctx {
      * counter (exclusive of later ones); set on each KEEPALIVE. */
     bool      dl_listen;
     uint32_t  dl_until_fc;
+    /* UWB_NET_PIN_KA_MISS_MAX: KEEPALIVE windows closed in a row without a
+     * GRANT refresh, and whether the window open now has seen one. */
+    uint8_t   pin_ka_miss;
+    bool      pin_refresh_seen;
     /* uwb_net_pos_info_due() state: the answered-anchor set of the last INFO
      * fix and the fixes since; info_valid false = the next fix asks. */
     bool      info_valid;
@@ -443,6 +462,11 @@ uint32_t uwb_net_handle(struct uwb_net_ctx *c, const struct uwb_net_event *ev);
  *  - for a pinned tag in the UWB_NET_RELAY_GRANT_WAIT_SF superframes after a
  *    KEEPALIVE (its CONFIG). Never in a BLINK cell. */
 bool     uwb_net_dl_listen_due(const struct uwb_net_ctx *c);
+
+/* Superframes left in the downlink wait in force (`dl` command): the relayed
+ * GRANT wait of a JOINING tag, or a pinned tag's KEEPALIVE window; 0 when none
+ * is open. Pure read; 0 for NULL. */
+uint32_t uwb_net_dl_wait_sf(const struct uwb_net_ctx *c);
 
 /* Ruling B1: whether the fix about to be published with the answered anchors
  * anchors[0..n-1] must carry TWR_POS_F_INFO (so the reporting anchor sends a

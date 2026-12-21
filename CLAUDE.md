@@ -122,6 +122,33 @@ Bench list `ANCLA_ESP32S3/docs/twr-hardening-bench.md`, section "Resultados de b
   of the time, it answers no multi-poll at any index, yet the tag hears its ABCN at -96.7 dB. `anchor_tab_select()` can
   still pick it as index 0 (selection is by ABCN level; nothing penalises an anchor that never answers) -- open item.
 
+## 2026-12-20: plan 4 (TWR multi-hop relay), tag side -- host-tested, built, NOT run on hardware
+
+Branch `feat/twr-product`. Task 12 (`ae55232`, pure core) + Task 13 (runner wiring). Plan, briefs and reports:
+`ANCLA_ESP32S3/.superpowers/sdd/2026-12-18-twr-multihop-plan4-relay/`. Nothing flashed, nothing on air.
+- **Extended PHR (D3):** `CONFIG_TAG_UWB_PHR_EXT` (Kconfig, default y, `prj.conf` y) -> `TAG_UWB_PHRMODE` in
+  `src/phy_config.h`, used by `config_options` (the only `dwt_configure()` input: `uwb_init()`, production and cal
+  image). It is a PHY property and must match the anchors' `CONFIG_ANCLA_UWB_PHR_EXT`. `dw_wake()` relies on the
+  AON restore (`DWT_CONFIG`) for SYS_CFG/PHR mode -- believed, not verified on hardware (bench item). Every RX read
+  keeps its `flen <= buffer` guard; an uplink aggregate > 125 B is simply dropped by the tag.
+- **ABCN region (R1/R10):** `T_ABCN_MS` = 24 (22740 uus: 16 slots of 1220 + the GDL slot 16), CAP start 27 ms, CFP
+  start 36 ms. Copies in `src/sf_sync.h`, cross-checked by `tests/abcn_pin` against ANCLA `abcn_sched.h`.
+- **Downlink listen (R5):** `uwb_net_dl_listen_due()` (JOINING in a TWR cell; a pinned tag for
+  `UWB_NET_RELAY_GRANT_WAIT_SF` = 5 superframes after each KEEPALIVE) makes the runner receive over the WHOLE ABCN
+  region like a discovery superframe (early re-arm after each ABCN). Every relay ABCN's DL block and the gateway's
+  GDL frame (`SF_SYNC_GDL`, never a sync source) go to `dl_rx_scan()`. A relayed GRANT becomes `UWB_EV_GRANT` with
+  `relay_grant` (fed BEFORE the beacon event); a relayed CONFIG goes through `dl_rx_config_set()` ->
+  `uwb_dl_apply()` (+ cancel/identify) + `UWB_EV_CONFIG`, acked by the next KEEPALIVE.
+- **Pinned slot (R6):** a relayed GRANT pins `tx_slot`; the sweep uses `sf0_ms + T_CFP_START_MS + tx_slot * 9` with
+  `uwb_radio_sleep_until_strict()`, never reading the slot map (`take_schedule()` in `uwb_net.c`).
+- **Seat-loss for a pinned tag (ruling on Task 12 I1):** the gateway sends one GRANT refresh per KEEPALIVE of a live
+  pinned seat. `uwb_net.c` counts KEEPALIVE windows that close with no refresh (`pin_ka_miss`); at
+  `UWB_NET_PIN_KA_MISS_MAX` = 3 the pin is dropped and the tag JOINs again on that beacon (`RESCAN pin` on NUS). A
+  refresh, or any GRANT taken in JOINING, clears the count.
+- **B1:** `uwb_net_pos_info_due()` sets `TWR_POS_F_INFO` on published fixes; `position_publish7()` lets it through.
+- **`dl` (NUS):** `GW <relayed GRANTs> rx <listen superframes>`, `CF <CONFIGs applied> bd <bad>`,
+  `PN <slot|-> <wait sf>`, `KM <silent KA windows> PD <pins dropped>`; `dl rst` zeroes the counters.
+
 ## 2026-12-19: tag antenna delay calibrated against an ANCLA anchor (`58983d7`)
 
 The tag's stored `CAL 16141/16141` (PLEN_1024 era) added **+1.1 m to every range** at this PHY. No reference responder, and ANCLA
@@ -324,7 +351,9 @@ Per-test source sets (the second argument list varies):
 | `tests/alert_relay/` | `src/alert_relay.c` + `src/uwb_frame_802_15_4z.c` (the latter for `struct uwb_alert`) |
 | `tests/tag_alert/` | `src/tag_alert_core.c src/cal_math.c` (the boot record's CRC) |
 | `tests/mpoll_trace/` | `src/mpoll_trace_core.c` |
-| `tests/anchor_tab/` | `src/anchor_tab.c` |
+| `tests/anchor_tab/` | `src/anchor_tab.c` (`-lm`) |
+| `tests/dl_rx/` | `src/dl_rx.c src/twr_frame.c` |
+| `tests/abcn_pin/` | header only; also `-I../ANCLA_ESP32S3/src -I../ANCLA_ESP32S3/tests/mac_budget/shim` (checks the `sf_sync.h` copies against ANCLA `abcn_sched.h`) |
 
 `pos_solver.c` **is now host-testable.** It used to depend on CMSIS-DSP (`arm_mat_inverse_f32`), which is why `pos_residual.c` was split out; the Gauss-Newton rewrite (2026-08-22) needs only a closed-form 2x2 inverse, so CMSIS is gone from it. `pos_residual.c` stays a separate file — the split costs nothing and `pos_solver.c` still uses it. `CONFIG_CMSIS_DSP` remains in `prj.conf` but nothing in the positioning path uses it any more. On-target math checks still go through `cal selftest` over BLE NUS.
 
@@ -351,6 +380,7 @@ src/
   wdt.c/h               — Boot-guard task watchdog (10 s): armed before DW3000 bring-up, fed forever after a good boot
   uwb_ss_initiator.c/h  — multi-poll initiator: `uwb_mpoll_exchange()`, `position_publish7()` (POS7 0xF3; the tag no longer emits 0xEA), `mp` statistics/gap/RAW knobs, twr_log() + 8-slot msgq. `uwb_mpoll_exchange()`: one MPOL (0xE3) to up to 4 anchors, the RESP7 (0xF4) frames are captured in the RX callback (ISR context, immediate RX re-arm, in-ISR capture); the first-response RX window is `rxaftertxdelay = 1000 - 262 - (poll_len+2)*10 - 22 - 100` uus (286 for n=4; the plan said 600, which opens RX inside the first response preamble)
   mpoll_core.c/h        — pure multi-poll core: per-response delays (1000 + i*step uus), SS-TWR range, RX level, `mpoll_stats`; host-tested
+  dl_rx.c/h             — pure relay-downlink filter: GRANT (by EUI) / CONFIG (by short address) out of an ABCN or GDL DL block; host-tested
   anchor_tab.c/h        — pure anchor table fed by ABCN (position, own RX level) and `anchor_tab_select()` (best <= 4); host-tested
   sf_sync.c/h           — pure superframe-sync helpers: `sf_sync_classify()` (gateway 0xE5 or a valid ABCN hop 1..3 -> source + frame_counter), `sf_sync_offset_us()`, `sf_sync_start_ms()` (rx_ms - announced offset), `sf_sync_better()` (gateway > lower hop > higher level > lower addr); host-tested in `tests/sf_sync/`
   uwb_net_runner.c/h    — runner: sync from the first 0xE5/ABCN, passive discovery (no 0xE2), anchor_sweep(), uwb_radio_ops impl, `ab` stats

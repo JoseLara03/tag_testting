@@ -21,6 +21,21 @@ config TAG_MPOLL_TRACE
 
 	  Off in production. rtt.conf turns it on.
 
+config TAG_UWB_PHR_EXT
+	bool "DW3000 extended PHR (frames up to 1023 B)"
+	default y
+	help
+	  TWR plan 4 D3: dwt_configure() runs every frame in the DW
+	  proprietary extended PHR mode, so a 0xF2 uplink aggregate over
+	  125 B can be received. A PHY property: it MUST match the anchors'
+	  CONFIG_ANCLA_UWB_PHR_EXT (y on every node by default), or nothing
+	  decodes. The airtime of a short frame does not change. Say n only
+	  together with the anchors' fallback (uplink split in <= 125 B frames).
+
+	  Every dwt_configure() of the tag goes through config_options
+	  (src/phy_config.c), production and calibration image alike; the
+	  deep-sleep wake (dw_wake()) restores it from AON (DWT_CONFIG).
+
 config TAG_DW_SPI_POLLED
 	bool "Polled register-level SPIM1 driver for the DW3000"
 	default y

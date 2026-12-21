@@ -17,6 +17,7 @@
 #include "mpoll_core.h"
 #include "anchor_tab.h"
 #include "sf_sync.h"
+#include "dl_rx.h"
 #include "pos_solver.h"
 #include "pos_ekf.h"
 #include "pos_cfg.h"
@@ -178,6 +179,27 @@ static inline uint8_t blink_slot_for_seat(uint8_t seat_id)
 
 /* Counters for the `pwr dl` command; written by the runner only. */
 static volatile uint32_t dl_rx_cnt, dl_skip_cnt, dl_bad_cnt;
+
+/* ---- Relay downlink (TWR cell, plan 4: ABCN DL blocks + the GDL frame) -----
+ * Counters and a snapshot for the `dl` command. Runner thread writes, the BT RX
+ * thread reads advisory values (aligned words, no lock). */
+static volatile uint32_t rdl_listen_cnt;   /* DL-listen superframes ("attempts") */
+static volatile uint32_t rdl_grant_cnt;    /* relayed GRANTs fed to the FSM (incl. refreshes) */
+static volatile uint32_t rdl_cfg_cnt;      /* relayed CONFIGs applied */
+static volatile uint32_t rdl_bad_cnt;      /* DL blocks that did not frame / bad CONFIGs */
+static volatile uint32_t rdl_pin_drop_cnt; /* pins dropped by UWB_NET_PIN_KA_MISS_MAX */
+static volatile uint8_t  rdl_pin_slot = 0xFFu;   /* pinned tx_slot, 0xFF = not pinned */
+static volatile uint8_t  rdl_ka_miss;
+static volatile uint32_t rdl_wait_sf;
+
+/* What one superframe's DL listen found for this tag: the first relayed GRANT
+ * (every relay repeats the same element) and the last CONFIG. */
+struct dl_pend {
+    bool                 grant;
+    struct twr_dl_grant  g;
+    bool                 cfg;
+    struct twr_dl_config c;
+};
 /* Cycle counter at the start of the last uwb_radio_tx_cap() TX. */
 static volatile uint32_t last_tx_cyc;
 
@@ -676,6 +698,29 @@ static void dw_wake(void)
     decamutexoff(s);
 }
 
+/* One DL block (an anchor ABCN's or the gateway's GDL frame) into `p`. The
+ * whole block is validated by dl_rx_scan() before anything is taken. */
+static void dl_feed(struct dl_pend *p, const uint8_t *dl, uint8_t dl_len,
+                    uint16_t my_addr, bool want_grant)
+{
+    struct dl_rx_out o[4];
+    int n = dl_rx_scan(dl, dl_len, runner_eui, my_addr, want_grant, o, 4);
+
+    if (n < 0) {
+        rdl_bad_cnt++;
+        return;
+    }
+    for (int i = 0; i < n; i++) {
+        if (o[i].kind == DL_RX_GRANT && !p->grant) {
+            p->grant = true;
+            p->g     = o[i].grant;
+        } else if (o[i].kind == DL_RX_CONFIG) {
+            p->cfg = true;
+            p->c   = o[i].config;
+        }
+    }
+}
+
 /* =========================================================================
  * Runner thread
  * ========================================================================= */
@@ -870,6 +915,26 @@ static void runner_fn(void *p1, void *p2, void *p3)
             }
         }
 
+        /* Downlink listen (plan 4, ruling R5): after a JOIN (TWR cell) and in
+         * the UWB_NET_RELAY_GRANT_WAIT_SF superframes after a pinned tag's
+         * KEEPALIVE, receive over the WHOLE ABCN region -- every ABCN slot and
+         * the gateway's GDL slot -- exactly like a discovery superframe (H2:
+         * adjacent ABCN slots are heard with the early re-arm), and feed every
+         * DL block to dl_rx. Decided before the RX, like want_discover.
+         * want_grant: a JOINING tag waits for its GRANT, a pinned one for the
+         * gateway's refresh (UWB_NET_PIN_KA_MISS_MAX). */
+        const bool want_dl = !scanning && !blink_cfg_enabled() &&
+                             uwb_net_dl_listen_due(&ctx);
+        const bool want_region = want_discover || want_dl;
+        const bool dl_want_grant = (ctx.state == UWB_ST_JOINING) || ctx.pinned;
+        const uint16_t dl_my_addr = (ctx.state == UWB_ST_JOINING) ? 0u : ctx.short_addr;
+        struct dl_pend dlp;
+
+        memset(&dlp, 0, sizeof(dlp));
+        if (want_dl) {
+            rdl_listen_cnt++;
+        }
+
         /* The narrow window is centred on the predicted superframe start. If
          * the current sync source is an ABCN, its frame ends offset_us later
          * (plus its airtime), so stretch the END of the window to cover it
@@ -960,7 +1025,25 @@ static void runner_fn(void *p1, void *p2, void *p3)
             struct sf_sync_src fs;
             uint32_t           fc = 0;
 
-            if (sf_sync_classify(sync_rx_buf, (size_t)len, &fs, &fc) != 0) {
+            int crc = sf_sync_classify(sync_rx_buf, (size_t)len, &fs, &fc);
+
+            if (crc == SF_SYNC_GDL) {
+                /* The gateway's downlink frame (hop-0 ABCN in the GDL slot):
+                 * never a sync source, only its DL block is read. */
+                if (want_dl) {
+                    struct twr_abcn gab;
+                    uint16_t        gsrc = 0;
+                    const uint8_t  *gdl = NULL;
+                    uint8_t         gdl_len = 0;
+
+                    if (twr_abcn_parse(sync_rx_buf, (size_t)len, &gsrc, &gab,
+                                       &gdl, &gdl_len) == 0 && gdl_len > 0u) {
+                        dl_feed(&dlp, gdl, gdl_len, dl_my_addr, dl_want_grant);
+                    }
+                }
+                continue;
+            }
+            if (crc != 0) {
                 continue;   /* cross-traffic */
             }
 
@@ -975,7 +1058,7 @@ static void runner_fn(void *p1, void *p2, void *p3)
                 /* Level first: nothing may arm another RX before this read. */
                 lvl = last_frame_level();
                 TRACE_T(MPT_AB_RD_DIAG);
-                if (want_discover) {
+                if (want_region) {
                     /* Discovery keeps listening to the end of the ABCN region
                      * (the loop goes round again whatever this frame is): arm
                      * the receiver NOW, before the parse, table update and
@@ -993,14 +1076,20 @@ static void runner_fn(void *p1, void *p2, void *p3)
 #endif
                 }
                 ab_rx_total++;
-                if (want_discover &&
+                if (want_region &&
                     twr_abcn_parse(sync_rx_buf, (size_t)len, &asrc, &ab,
                                    &adl, &adl_len) == 0) {
-                    anchor_tab_heard(&atab, asrc, ab.hop, ab.tx_offset_hi32,
-                                     ab.x_mm, ab.y_mm, ab.z_mm, lvl);
+                    if (want_discover) {
+                        anchor_tab_heard(&atab, asrc, ab.hop, ab.tx_offset_hi32,
+                                         ab.x_mm, ab.y_mm, ab.z_mm, lvl);
+                    }
+                    if (want_dl && adl_len > 0u) {
+                        dl_feed(&dlp, adl, adl_len, dl_my_addr, dl_want_grant);
+                    }
 #ifdef CONFIG_TAG_MPOLL_TRACE
-                    LOG_INF("ABCN a=%04x h=%u lvl=%d off=%u t=%u", asrc, ab.hop, lvl,
-                            (unsigned)ab.tx_offset_hi32, uwb_radio_now_ms());
+                    LOG_INF("ABCN a=%04x h=%u lvl=%d off=%u dl=%u t=%u", asrc, ab.hop, lvl,
+                            (unsigned)ab.tx_offset_hi32, (unsigned)adl_len,
+                            uwb_radio_now_ms());
 #endif
                 }
             }
@@ -1048,20 +1137,23 @@ static void runner_fn(void *p1, void *p2, void *p3)
                 beacon_rx_ts40 = (beacon_rx_ts40 - back) & 0xFFFFFFFFFFULL;
             }
 
-            if (!want_discover) {
+            if (!want_region) {
                 break;
             }
-            /* Discovery superframe: keep listening through the ABCN region. */
+            /* Discovery / downlink superframe: keep listening through the
+             * ABCN region, GDL slot included (it ends before the CAP). */
             bcn_deadline = bcn_rx_ms + T_CAP_START_MS;
         }
 
         rx_prearmed = false;   /* never carry a pre-arm out of the listen loop */
 
-        if (want_discover && sync_ok) {
+        if (want_region && sync_ok) {
             /* The receiver may still be armed (the loop ended on the deadline,
              * not on a frame): stop it before any TX. */
             dwt_forcetrxoff();
             dwt_writesysstatuslo(SYS_STATUS_ALL_RX_TO | SYS_STATUS_ALL_RX_ERR);
+        }
+        if (want_discover && sync_ok) {
             disc_n = discovery_round_end();
             disc_listened = true;
             uwb_sweep_gate_discovered(&sweep_gate, uwb_radio_now_ms(),
@@ -1144,7 +1236,56 @@ static void runner_fn(void *p1, void *p2, void *p3)
             scan_backoff_fail(&backoff);
         }
 
-        uint32_t act = uwb_net_handle(&ctx, &ev);
+        /* Relayed downlink found by this superframe's listen, fed BEFORE the
+         * beacon event: a relayed GRANT confirms a JOIN (so the beacon does not
+         * send another one), and a pinned tag's refresh must be counted before
+         * the beacon that may close its KEEPALIVE window (uwb_net.c accepts
+         * either order, this one is the natural one). */
+        uint32_t dl_act = 0;
+
+        if (dlp.grant) {
+            struct uwb_net_event gev;
+
+            dl_rx_grant_event(&dlp.g, &gev);
+            rdl_grant_cnt++;
+            dl_act = uwb_net_handle(&ctx, &gev);
+        }
+        if (dlp.cfg) {
+            struct uwb_config_set cs;
+            int eff = -EINVAL;
+
+            if (dl_rx_config_set(&dlp.c, &cs) == 0) {
+                eff = uwb_dl_apply(&ctx.dl, &cs, tag_alert_active(),
+                                   tag_alert_epoch());
+            }
+            if (eff < 0) {
+                rdl_bad_cnt++;
+            } else {
+                /* Periods are in force for the next superframe; the next
+                 * KEEPALIVE reports them (it is the ack, D10). */
+                rdl_cfg_cnt++;
+                if (eff == UWB_DL_EFF_CANCEL) {
+                    tag_alert_cancel();
+                } else if (eff == UWB_DL_EFF_IDENTIFY) {
+                    tag_ui_identify(UWB_IDENTIFY_MS);
+                }
+                struct uwb_net_event cev = { .kind = UWB_EV_CONFIG };
+                uwb_net_handle(&ctx, &cev);
+            }
+        }
+
+        const bool was_pinned = ctx.pinned;
+        uint32_t act = uwb_net_handle(&ctx, &ev) | dl_act;
+
+        if (was_pinned && !ctx.pinned && ctx.state == UWB_ST_JOINING) {
+            /* UWB_NET_PIN_KA_MISS_MAX windows without a GRANT refresh: the
+             * gateway no longer holds the pinned seat. Re-JOIN (act has it). */
+            rdl_pin_drop_cnt++;
+            twr_log("RESCAN pin\n");
+        }
+        rdl_pin_slot = ctx.pinned ? ctx.tx_slot : 0xFFu;
+        rdl_ka_miss  = ctx.pin_ka_miss;
+        rdl_wait_sf  = uwb_net_dl_wait_sf(&ctx);
 
         /* Suppress ranging while the antenna delays are uncalibrated. Seat
          * maintenance survives, so the tag stays on the network and is ready
@@ -1439,7 +1580,11 @@ static void runner_fn(void *p1, void *p2, void *p3)
                  * round (the interval expired between the pre-RX test and
                  * now), this cycle is skipped and the next one listens. */
             } else {
-                /* Sleep until our CFP slot start. */
+                /* Sleep until our CFP slot start. A pinned tag (relayed
+                 * GRANT, R6) reads no slot map: its tx_slot is the reserved
+                 * slot from the GRANT, kept by take_schedule(), and sf0_ms is
+                 * the superframe start whether the sync came from the beacon
+                 * or an ABCN. */
                 uint32_t slot_start = sf0_ms
                     + T_CFP_START_MS
                     /* tx_slot, NOT seat_id. This is a TDMA slot offset, and
@@ -1550,12 +1695,32 @@ static void runner_fn(void *p1, void *p2, void *p3)
                             used[nu++] = sweep_used[i];
                         }
                     }
+                    /* B1: TWR_POS_F_INFO when the FSM wants a TAGINFO
+                     * (first fix after a GRANT, answered set changed, or
+                     * every UWB_POS_INFO_EVERY fixes). */
+                    uint8_t fl = p7_flags();
+
+                    if (uwb_net_pos_info_due(&ctx, used, nu)) {
+                        fl |= TWR_POS_F_INFO;
+                    }
                     position_publish7(&pos, used, NULL, nu,
-                                      ctx.short_addr, p7_flags(), &ctx.dl);
+                                      ctx.short_addr, fl, &ctx.dl);
                 } else if (raw && sweep_answered() >= 3) {
+                    uint16_t ans[MPOLL_MAX];
+                    uint8_t  na = 0;
+                    uint8_t  fl = p7_flags();
+
+                    for (uint8_t i = 0; i < sweep_n_polled; i++) {
+                        if (sweep_range_mm[i] != MPOLL_RANGE_NONE) {
+                            ans[na++] = sweep_polled[i];
+                        }
+                    }
+                    if (uwb_net_pos_info_due(&ctx, ans, na)) {
+                        fl |= TWR_POS_F_INFO;
+                    }
                     position_publish7(NULL, sweep_polled, sweep_range_mm,
                                       sweep_n_polled, ctx.short_addr,
-                                      p7_flags(), &ctx.dl);
+                                      fl, &ctx.dl);
                 }
 
 
@@ -1677,6 +1842,30 @@ void uwb_net_runner_dl_get(uint32_t *rx, uint32_t *skip, uint32_t *bad)
     if (rx)   { *rx   = dl_rx_cnt; }
     if (skip) { *skip = dl_skip_cnt; }
     if (bad)  { *bad  = dl_bad_cnt; }
+}
+
+void uwb_net_runner_rdl_get(struct uwb_rdl_stats *out)
+{
+    if (out == NULL) {
+        return;
+    }
+    out->grants   = rdl_grant_cnt;
+    out->listens  = rdl_listen_cnt;
+    out->configs  = rdl_cfg_cnt;
+    out->bad      = rdl_bad_cnt;
+    out->pin_drop = rdl_pin_drop_cnt;
+    out->pin_slot = rdl_pin_slot;
+    out->ka_miss  = rdl_ka_miss;
+    out->wait_sf  = rdl_wait_sf;
+}
+
+void uwb_net_runner_rdl_reset(void)
+{
+    rdl_grant_cnt    = 0;
+    rdl_listen_cnt   = 0;
+    rdl_cfg_cnt      = 0;
+    rdl_bad_cnt      = 0;
+    rdl_pin_drop_cnt = 0;
 }
 
 void uwb_net_runner_ab_get(struct uwb_ab_stats *out)

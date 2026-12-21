@@ -62,6 +62,20 @@ void uwb_net_runner_sched_reset_stats(void);
  * they would not fit before the BLINK, and CONFIG_SETs rejected as invalid. */
 void uwb_net_runner_dl_get(uint32_t *rx, uint32_t *skip, uint32_t *bad);
 
+/* `dl` -- relay downlink of a TWR cell (plan 4: ABCN DL blocks + GDL frame). */
+struct uwb_rdl_stats {
+    uint32_t grants;      /* relayed GRANTs fed to the FSM (JOIN answers and refreshes) */
+    uint32_t listens;     /* DL-listen superframes (the attempts) */
+    uint32_t configs;     /* relayed CONFIGs applied */
+    uint32_t bad;         /* DL blocks that did not frame, CONFIGs refused */
+    uint32_t pin_drop;    /* pins dropped after UWB_NET_PIN_KA_MISS_MAX silent windows */
+    uint8_t  pin_slot;    /* pinned CFP slot, 0xFF = not pinned */
+    uint8_t  ka_miss;     /* KEEPALIVE windows closed in a row without a refresh */
+    uint32_t wait_sf;     /* superframes left in the open DL wait, 0 = none */
+};
+void uwb_net_runner_rdl_get(struct uwb_rdl_stats *out);
+void uwb_net_runner_rdl_reset(void);   /* counters only, not the snapshot */
+
 /* `ab` -- superframe-sync source and passive-discovery counters. */
 struct uwb_ab_stats {
     bool     src_valid;

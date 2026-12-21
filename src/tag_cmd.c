@@ -328,6 +328,48 @@ static bool cmd_ab(const char *buf)
 	return true;
 }
 
+/* `dl` -- relay downlink of a TWR cell (plan 4). Each line <= 20 B:
+ *   GW <grants> rx <listens>   relayed GRANTs fed (JOIN answers + refreshes) /
+ *                              DL-listen superframes
+ *   CF <configs> bd <bad>      relayed CONFIGs applied / bad blocks or CONFIGs
+ *   PN <slot|-> <wait>         pinned CFP slot, superframes left in the DL wait
+ *   KM <miss> PD <drops>       silent KEEPALIVE windows in a row / pins dropped
+ * `dl rst` zeroes the counters. */
+static bool cmd_dl(const char *buf)
+{
+	char msg[24];
+
+	if (strcmp(buf, "dl rst") == 0) {
+		uwb_net_runner_rdl_reset();
+		ble_log_send("DL rst\n");
+		return true;
+	}
+	if (strcmp(buf, "dl") != 0) {
+		return false;
+	}
+
+	struct uwb_rdl_stats s;
+
+	uwb_net_runner_rdl_get(&s);
+	snprintf(msg, sizeof(msg), "GW %u rx %u\n", (unsigned)cap_u(s.grants, 9999u),
+		 (unsigned)cap_u(s.listens, 99999u));
+	ble_log_send(msg);
+	snprintf(msg, sizeof(msg), "CF %u bd %u\n", (unsigned)cap_u(s.configs, 9999u),
+		 (unsigned)cap_u(s.bad, 9999u));
+	ble_log_send(msg);
+	if (s.pin_slot != 0xFFu) {
+		snprintf(msg, sizeof(msg), "PN %u %u\n", (unsigned)s.pin_slot,
+			 (unsigned)cap_u(s.wait_sf, 999u));
+	} else {
+		snprintf(msg, sizeof(msg), "PN - %u\n", (unsigned)cap_u(s.wait_sf, 999u));
+	}
+	ble_log_send(msg);
+	snprintf(msg, sizeof(msg), "KM %u PD %u\n", (unsigned)s.ka_miss,
+		 (unsigned)cap_u(s.pin_drop, 9999u));
+	ble_log_send(msg);
+	return true;
+}
+
 static void tag_cmd_on_rx(const uint8_t *data, uint16_t len)
 {
 	char buf[24];
@@ -471,6 +513,13 @@ static void tag_cmd_on_rx(const uint8_t *data, uint16_t len)
 	if (strncmp(buf, "ab", 2) == 0 && (buf[2] == '\0' || buf[2] == ' ')) {
 		if (!cmd_ab(buf)) {
 			ble_log_send("AB ?\n");
+		}
+		return;
+	}
+
+	if (strncmp(buf, "dl", 2) == 0 && (buf[2] == '\0' || buf[2] == ' ')) {
+		if (!cmd_dl(buf)) {
+			ble_log_send("DL ?\n");
 		}
 		return;
 	}
