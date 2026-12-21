@@ -44,6 +44,26 @@ with `git stash apply <tag>`). The other feature branches were already contained
 in `tdoa` and were deleted. Older mentions of `master` or
 `feat/rtls-scale-tdoa` below mean history that now lives in `tdoa`.
 
+## 2026-12-21: plan 5 (cadences, reservations), tag side -- host-tested, built, NOT run on hardware
+
+Branch `feat/twr-plan5`. Plan and bench live in the ANCLA repo (`docs/superpowers/plans/2026-12-21-twr-multihop-plan5-cadences.md`,
+`docs/twr-cadence-bench.md`).
+- **`src/resv_due.{c,h}`** is a byte-identical copy of ANCLA's (the gateway plans, the tag follows; checked by `tools/test_twr_plans1_3.sh`).
+  A tag with a reservation (`ctx.pinned`: relay GRANT, DL GRANT through the GDL, or a CONFIG that carries one) transmits when
+  `resv_due(reservation, fc, ratio, moving)`: MOVING (tier FAST) every occurrence, STATIC one in `resv_ratio(dl.moving_p100, dl.static_p100)`.
+  `uwb_net_effective_skip()` for such a tag = `min(UWB_LISTEN_SKIP_CAP, resv_next_due)`; **`UWB_TWR_STATIC_SKIP_CAP` (hardening T6) now applies
+  only to a tag without a reservation.**
+- **Direct seats seek their reservation:** after the legacy GRANT in a TWR cell `resv_seek` opens a 5-superframe DL window (and again after each
+  KEEPALIVE) until a DL GRANT / CONFIG with a valid reservation arrives (`adopt_resv()` -> `pinned`); meanwhile the tag follows the beacon slot map,
+  which the gateway fills from the reservation (fallback, moving cadence only).
+- **10 Hz:** `uwb_net_second_slot()` (pinned, MOVING, period 1, `slot_b` valid and != `slot_a`); the runner sweeps once per slot (`for pass`).
+- **Lease:** `lease_len` = the granted lease (the gateway sizes it >= 3 x static period); renewal at half of it. **Periods:** `uwb_dl` gained
+  `moving_p100/static_p100` (`uwb_dl_set_p100`, applied after `uwb_dl_apply` for a relayed CONFIG); `dl_rx_config_set` clamps the superframe view to
+  25 (was `-ERANGE`), the KEEPALIVE keeps reporting the clamped pair.
+- **Verified:** host suites uwb_net, uwb_dl, dl_rx, resv_due pass (`-std=c99 -Wall -Wextra -Werror`); tag build: see the ANCLA CLAUDE.md section. Not flashed.
+- **Open (bench):** the CONFIG with the exact periods is repeated but not acknowledged (the KEEPALIVE reports the clamped pair); a lost one leaves the
+  tag on defaults 2/50 (more transmissions, never fewer); `dl` does not print the reservation yet; the 1500-superframe skip is untested.
+
 ## 2026-12-18: TWR hardening (step 3.5) -- host-tested, NOT run on hardware
 
 **Branch `feat/twr-product`** (both repos). Plan `docs/superpowers/plans/2026-12-18-twr-hardening.md`; **the exit gate is
