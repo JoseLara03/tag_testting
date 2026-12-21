@@ -468,6 +468,29 @@ bool     uwb_net_dl_listen_due(const struct uwb_net_ctx *c);
  * is open. Pure read; 0 for NULL. */
 uint32_t uwb_net_dl_wait_sf(const struct uwb_net_ctx *c);
 
+/* CAP mini-slot TX timing (Task 13 review I1). A CAP frame (JOIN, KEEPALIVE,
+ * ALERT) is sent at the ABSOLUTE instant cap_start + minislot * mini-slot, never
+ * relative to "now": a relative delay after a late start shifts every mini-slot
+ * by the overrun, and mini-slot 3 then spills into CFP slot 0 (another tag's
+ * multi-poll). A frame whose instant has already passed by more than this slack
+ * is NOT sent this superframe (it retries in the next CAP). 1 ms: a mini-slot
+ * is 2 ms (T_MINISLOT_MS, ~1.5 ms of it usable) and the longest CAP frame
+ * (ALERT, 34 B) is ~0.6 ms at PLEN_256/850k, so up to 1 ms late (the ms clock
+ * truncates, so "1" is < 2 ms real) still ends inside its own mini-slot. */
+#define UWB_CAP_TX_SLACK_MS  1u
+
+/* Whether a CAP frame due at slot_ms may still go out at now_ms (both on the
+ * same monotonic ms clock, wrap-safe): true when now is not later than slot_ms
+ * by more than UWB_CAP_TX_SLACK_MS (early is fine: the caller sleeps to the
+ * instant first). Pure. */
+bool     uwb_net_cap_tx_due(uint32_t now_ms, uint32_t slot_ms);
+
+/* A KEEPALIVE the FSM asked for was NOT transmitted (its CAP instant had
+ * passed, uwb_net_cap_tx_due()): undo the optimistic renewal so the next beacon
+ * asks again, and close a pinned tag's downlink window without counting it as a
+ * window with no refresh (the gateway never got a KEEPALIVE to refresh). Pure. */
+void     uwb_net_keepalive_unsent(struct uwb_net_ctx *c);
+
 /* Ruling B1: whether the fix about to be published with the answered anchors
  * anchors[0..n-1] must carry TWR_POS_F_INFO (so the reporting anchor sends a
  * TAGINFO and the gateway learns n_anchors). True on the first fix after a

@@ -16,8 +16,11 @@ int  uwb_radio_rx_beacon(uint8_t *buf, size_t buf_len, uint32_t timeout_ms);
  * received it and before any other uwb_radio_rx_beacon() call. Returns 0
  * before the first successful RX. */
 uint64_t uwb_radio_last_rx_ts40(void);
-/* TX one frame in a CAP mini-slot (caller applies Aloha backoff via slot arg). */
-int  uwb_radio_tx_cap(const uint8_t *buf, size_t len, uint8_t minislot);
+/* TX one frame in CAP mini-slot `minislot` (Aloha), at the absolute instant
+ * cap_start_ms + minislot * mini-slot; -ETIME (not sent) when that instant has
+ * passed by more than UWB_CAP_TX_SLACK_MS. */
+int  uwb_radio_tx_cap(const uint8_t *buf, size_t len, uint32_t cap_start_ms,
+                      uint8_t minislot);
 /* Run discovery; fill anchor coords/ids; return anchor count. */
 int  uwb_radio_discover(struct pos_meas *out, size_t max);
 /* Range the previously discovered anchors; fill ranges; return count. */

@@ -1779,6 +1779,46 @@ static void test_direct_grant_clears_ka_miss(void)
     CHECK(u.pin_ka_miss == 0 && u.state == UWB_ST_RANGING);
 }
 
+/* Task 13 review I1: a CAP frame goes out at its absolute instant, up to
+ * UWB_CAP_TX_SLACK_MS late, and is skipped beyond that. */
+static void test_cap_tx_due(void)
+{
+    CHECK(UWB_CAP_TX_SLACK_MS == 1u);
+    CHECK(uwb_net_cap_tx_due(1000, 1000));          /* on time */
+    CHECK(uwb_net_cap_tx_due(998, 1000));           /* early (the caller sleeps first) */
+    CHECK(uwb_net_cap_tx_due(1001, 1000));          /* slightly late, within slack */
+    CHECK(!uwb_net_cap_tx_due(1002, 1000));         /* too late: would spill */
+    CHECK(!uwb_net_cap_tx_due(1500, 1000));
+    CHECK(uwb_net_cap_tx_due(0x00000000u, 0xFFFFFFFFu));   /* wrap: 1 ms late */
+    CHECK(!uwb_net_cap_tx_due(0x00000002u, 0xFFFFFFFFu));  /* wrap: 3 ms late */
+    CHECK(uwb_net_cap_tx_due(0xFFFFFFF0u, 0x00000005u));   /* wrap: early */
+}
+
+/* A skipped KEEPALIVE is asked again on the next beacon, and a pinned tag's
+ * window for it is dropped without counting as a refresh-less window. */
+static void test_keepalive_unsent(void)
+{
+    struct uwb_net_ctx c; to_pinned_ranging(&c, 9);
+    c.lease_remaining = UWB_NET_LEASE_SF / 2;
+    struct uwb_net_event b = ev_beacon(20, false, 0);
+    CHECK(uwb_net_handle(&c, &b) & UWB_ACT_SEND_KEEPALIVE);
+    CHECK(c.dl_listen);
+    uwb_net_keepalive_unsent(&c);
+    CHECK(!c.dl_listen && c.pin_ka_miss == 0 && c.lease_remaining == 0);
+    struct uwb_net_event b2 = ev_beacon(21, false, 0);
+    CHECK(uwb_net_handle(&c, &b2) & UWB_ACT_SEND_KEEPALIVE);
+    CHECK(c.dl_listen && c.pin_ka_miss == 0);
+
+    struct uwb_net_ctx u; to_ranging(&u, UWB_TIER_FAST);
+    u.lease_remaining = UWB_NET_LEASE_SF / 2;
+    struct uwb_net_event bu = ev_beacon(2, true, 3);
+    CHECK(uwb_net_handle(&u, &bu) & UWB_ACT_SEND_KEEPALIVE);
+    uwb_net_keepalive_unsent(&u);
+    struct uwb_net_event bu2 = ev_beacon(3, true, 3);
+    CHECK(uwb_net_handle(&u, &bu2) & UWB_ACT_SEND_KEEPALIVE);
+    uwb_net_keepalive_unsent(NULL);
+}
+
 /* The `dl` command's wait: the relayed GRANT wait while JOINING, the
  * KEEPALIVE window while pinned, 0 otherwise. */
 static void test_dl_wait_sf(void)
@@ -1814,6 +1854,8 @@ int main(void)
     test_pin_refresh_resets_ka_miss();
     test_direct_grant_clears_ka_miss();
     test_dl_wait_sf();
+    test_cap_tx_due();
+    test_keepalive_unsent();
     test_proto_ver_matches_frame_module();
     test_init();
     test_tier_params();

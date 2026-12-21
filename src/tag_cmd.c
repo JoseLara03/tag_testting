@@ -334,6 +334,7 @@ static bool cmd_ab(const char *buf)
  *   CF <configs> bd <bad>      relayed CONFIGs applied / bad blocks or CONFIGs
  *   PN <slot|-> <wait>         pinned CFP slot, superframes left in the DL wait
  *   KM <miss> PD <drops>       silent KEEPALIVE windows in a row / pins dropped
+ *   CL <late>                  CAP frames skipped (mini-slot instant passed)
  * `dl rst` zeroes the counters. */
 static bool cmd_dl(const char *buf)
 {
@@ -366,6 +367,8 @@ static bool cmd_dl(const char *buf)
 	ble_log_send(msg);
 	snprintf(msg, sizeof(msg), "KM %u PD %u\n", (unsigned)s.ka_miss,
 		 (unsigned)cap_u(s.pin_drop, 9999u));
+	ble_log_send(msg);
+	snprintf(msg, sizeof(msg), "CL %u\n", (unsigned)cap_u(s.cap_late, 99999u));
 	ble_log_send(msg);
 	return true;
 }

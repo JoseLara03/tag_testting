@@ -177,6 +177,10 @@ static inline uint8_t blink_slot_for_seat(uint8_t seat_id)
  * i.e. the window always fits; uwb_dl_window_fits() stays the guard. */
 #define US_PER_MS_X1000_UUS   1026u   /* us per 1000 UUS, rounded up */
 
+/* CAP frames (JOIN/KEEPALIVE/ALERT) not sent because their mini-slot instant
+ * had passed (uwb_net_cap_tx_due()); shown by `dl`. Runner thread writes. */
+static volatile uint32_t cap_late_cnt;
+
 /* Counters for the `pwr dl` command; written by the runner only. */
 static volatile uint32_t dl_rx_cnt, dl_skip_cnt, dl_bad_cnt;
 
@@ -450,13 +454,26 @@ int uwb_radio_rx_beacon(uint8_t *buf, size_t buf_len, uint32_t timeout_ms)
 
 /*
  * Transmit a frame in a CAP mini-slot.
- * `minislot` is the zero-based mini-slot index; caller uses this as a simple
- * Aloha backoff (each slot is T_MINISLOT_MS wide).
+ * `minislot` is the zero-based mini-slot index (Aloha, each T_MINISLOT_MS
+ * wide); `cap_start_ms` is the CAP start in the uwb_radio_now_ms() clock.
+ * The TX goes out at the ABSOLUTE instant cap_start_ms + minislot *
+ * T_MINISLOT_MS (strict sleep: the grid is shared with other tags). It used to
+ * be a relative k_sleep from "now", so any lateness before it (a listen that
+ * ran to the CAP start, the FSM, the DL feed) shifted every mini-slot, and
+ * mini-slot 3 could land in CFP slot 0 (Task 13 review I1). If the instant has
+ * already passed by more than UWB_CAP_TX_SLACK_MS the frame is NOT sent:
+ * -ETIME, counted; the caller retries in a later CAP.
  */
-int uwb_radio_tx_cap(const uint8_t *buf, size_t len, uint8_t minislot)
+int uwb_radio_tx_cap(const uint8_t *buf, size_t len, uint32_t cap_start_ms,
+                     uint8_t minislot)
 {
-    /* Aloha slot delay */
-    k_sleep(K_MSEC((uint32_t)minislot * T_MINISLOT_MS));
+    const uint32_t at_ms = cap_start_ms + (uint32_t)minislot * T_MINISLOT_MS;
+
+    uwb_radio_sleep_until_strict(at_ms);
+    if (!uwb_net_cap_tx_due(uwb_radio_now_ms(), at_ms)) {
+        cap_late_cnt++;
+        return -ETIME;
+    }
 
     dwt_writetxdata((uint16_t)len, (uint8_t *)(uintptr_t)buf, 0);
     dwt_writetxfctrl((uint16_t)(len + 2U), 0, 0);   /* +2 for FCS */
@@ -474,14 +491,11 @@ int uwb_radio_tx_cap(const uint8_t *buf, size_t len, uint8_t minislot)
     return 0;
 }
 
-/* TWR cell only: the CAP follows the ABCN region, so JOIN / KEEPALIVE / ALERT
- * wait for it. A BLINK cell has no ABCN region and transmits as it always did.
- * Strict (non-interruptible): the mini-slot grid is shared with other tags. */
-static void wait_cap_start(uint32_t sf0_ms, bool blink)
+/* CAP start of this superframe: after the ABCN region in a TWR cell; a BLINK
+ * cell has no ABCN region (T_CAP_START_BLINK_MS, unchanged by proto 7). */
+static uint32_t cap_start_ms(uint32_t sf0_ms, bool blink)
 {
-    if (!blink) {
-        uwb_radio_sleep_until_strict(sf0_ms + T_CAP_START_MS);
-    }
+    return sf0_ms + (blink ? T_CAP_START_BLINK_MS : T_CAP_START_MS);
 }
 
 /*
@@ -1141,8 +1155,12 @@ static void runner_fn(void *p1, void *p2, void *p3)
                 break;
             }
             /* Discovery / downlink superframe: keep listening through the
-             * ABCN region, GDL slot included (it ends before the CAP). */
-            bcn_deadline = bcn_rx_ms + T_CAP_START_MS;
+             * ABCN region, GDL slot included. It ends one guard BEFORE the
+             * CAP start (the GDL slot ends ~23.3 ms after the beacon RMARKER,
+             * 26 ms still covers it), leaving the guard for the RX stop, the
+             * FSM and the DL feed before a CAP TX at its absolute instant
+             * (Task 13 review I1). */
+            bcn_deadline = bcn_rx_ms + T_CAP_START_MS - T_GUARD_MS;
         }
 
         rx_prearmed = false;   /* never carry a pre-arm out of the listen loop */
@@ -1300,15 +1318,19 @@ static void runner_fn(void *p1, void *p2, void *p3)
                                             runner_eui,
                                             (uint8_t)ctx.req_tier);
             if (jlen > 0) {
-                /* TWR cell: the CAP starts after the ABCN region. */
-                wait_cap_start(sf0_ms, ctx.blink_mode);
                 /* Pick a random mini-slot (0 .. N_CAP-1) for Aloha. */
                 uint8_t mslot = (uint8_t)(sys_rand32_get() % N_CAP);
-                uwb_radio_tx_cap(join_buf, (size_t)jlen, mslot);
+                int jtx = uwb_radio_tx_cap(join_buf, (size_t)jlen,
+                                           cap_start_ms(sf0_ms, ctx.blink_mode), mslot);
 
-                /* Listen briefly for a GRANT addressed to our EUI. */
+                /* Listen briefly for a GRANT addressed to our EUI -- unless
+                 * the JOIN never went out (too late for its mini-slot): then
+                 * there is no GRANT to wait for and no GRANT_MISS to report;
+                 * the FSM stays JOINING and the next beacon JOINs again,
+                 * without using up a retry. */
                 uint8_t grant_buf[UWB_FRAME_LEN_GRANT];
-                int glen = uwb_radio_rx_beacon(grant_buf, sizeof(grant_buf),
+                int glen = (jtx == -ETIME) ? -ETIME
+                         : uwb_radio_rx_beacon(grant_buf, sizeof(grant_buf),
                                                (uint32_t)N_CAP * T_MINISLOT_MS + T_GUARD_MS);
 
                 struct uwb_net_event gev = { 0 };
@@ -1341,7 +1363,9 @@ static void runner_fn(void *p1, void *p2, void *p3)
                  * yields UWB_ACT_RUN_DISCOVER, which the gate deliberately
                  * lets through — but the gate belongs on every path that can
                  * add actions, not only on the ones that currently need it. */
-                act |= uwb_net_gate_actions(uwb_net_handle(&ctx, &gev), cal_is_valid());
+                if (jtx != -ETIME) {
+                    act |= uwb_net_gate_actions(uwb_net_handle(&ctx, &gev), cal_is_valid());
+                }
             }
         }
 
@@ -1358,12 +1382,18 @@ static void runner_fn(void *p1, void *p2, void *p3)
                                                  ctx.dl.static_sf,
                                                  ctx.dl.act_seq);
             if (klen > 0) {
-                wait_cap_start(sf0_ms, ctx.blink_mode);
                 /* BLINK cell: mini-slot 0 or 1 only, so the CONFIG_SET window
                  * ends before the tag's own BLINK (spec §3). */
                 uint8_t mslot = (uint8_t)(sys_rand32_get() %
                                           (ctx.blink_mode ? 2u : (uint32_t)N_CAP));
-                int txr = uwb_radio_tx_cap(ka_buf, (size_t)klen, mslot);
+                int txr = uwb_radio_tx_cap(ka_buf, (size_t)klen,
+                                           cap_start_ms(sf0_ms, ctx.blink_mode), mslot);
+
+                if (txr == -ETIME) {
+                    /* Not sent: undo the optimistic renewal, the next beacon
+                     * asks again (and a pinned tag's window is not counted). */
+                    uwb_net_keepalive_unsent(&ctx);
+                }
 
                 if (txr == 0 && ctx.blink_mode) {
                     uint32_t ka_tx_us = ((uint32_t)T_CAP_START_BLINK_MS
@@ -1449,10 +1479,15 @@ static void runner_fn(void *p1, void *p2, void *p3)
                 int alen = uwb_frame_alert_build(abuf, sizeof(abuf), ctx.short_addr, &a);
 
                 if (alen > 0) {
-                    wait_cap_start(sf0_ms, ctx.blink_mode);
                     uint8_t mslot = (uint8_t)(sys_rand32_get() % N_CAP);
-                    uwb_radio_tx_cap(abuf, (size_t)alen, mslot);
-                    tag_alert_sent(now);
+
+                    /* Too late for its mini-slot: not sent, not marked sent,
+                     * so it goes out in the next CAP. */
+                    if (uwb_radio_tx_cap(abuf, (size_t)alen,
+                                         cap_start_ms(sf0_ms, ctx.blink_mode),
+                                         mslot) != -ETIME) {
+                        tag_alert_sent(now);
+                    }
                 }
             }
         }
@@ -1857,6 +1892,7 @@ void uwb_net_runner_rdl_get(struct uwb_rdl_stats *out)
     out->pin_slot = rdl_pin_slot;
     out->ka_miss  = rdl_ka_miss;
     out->wait_sf  = rdl_wait_sf;
+    out->cap_late = cap_late_cnt;
 }
 
 void uwb_net_runner_rdl_reset(void)
@@ -1866,6 +1902,7 @@ void uwb_net_runner_rdl_reset(void)
     rdl_cfg_cnt      = 0;
     rdl_bad_cnt      = 0;
     rdl_pin_drop_cnt = 0;
+    cap_late_cnt     = 0;
 }
 
 void uwb_net_runner_ab_get(struct uwb_ab_stats *out)

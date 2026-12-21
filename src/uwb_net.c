@@ -283,6 +283,22 @@ static bool pin_window_close(struct uwb_net_ctx *c)
     return true;
 }
 
+bool uwb_net_cap_tx_due(uint32_t now_ms, uint32_t slot_ms)
+{
+    return (int32_t)(now_ms - slot_ms) <= (int32_t)UWB_CAP_TX_SLACK_MS;
+}
+
+void uwb_net_keepalive_unsent(struct uwb_net_ctx *c)
+{
+    if (c == NULL) {
+        return;
+    }
+    c->lease_remaining = 0;          /* the next beacon sends it */
+    if (c->pinned && c->dl_listen && !c->pin_refresh_seen) {
+        c->dl_listen = false;        /* nothing to listen for, nothing to count */
+    }
+}
+
 uint32_t uwb_net_dl_wait_sf(const struct uwb_net_ctx *c)
 {
     if (c == NULL) {

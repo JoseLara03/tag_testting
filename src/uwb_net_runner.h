@@ -72,6 +72,7 @@ struct uwb_rdl_stats {
     uint8_t  pin_slot;    /* pinned CFP slot, 0xFF = not pinned */
     uint8_t  ka_miss;     /* KEEPALIVE windows closed in a row without a refresh */
     uint32_t wait_sf;     /* superframes left in the open DL wait, 0 = none */
+    uint32_t cap_late;    /* CAP frames skipped: their mini-slot instant had passed */
 };
 void uwb_net_runner_rdl_get(struct uwb_rdl_stats *out);
 void uwb_net_runner_rdl_reset(void);   /* counters only, not the snapshot */
