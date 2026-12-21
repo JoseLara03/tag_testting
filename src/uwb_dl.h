@@ -17,6 +17,13 @@ struct uwb_dl {
     uint8_t moving_sf;
     uint8_t static_sf;
     uint8_t act_seq;
+    /* Plan 5: the same two periods in units of 100 ms (1..3000), the TWR
+     * cell's exact cadence. moving_sf / static_sf are the superframe view the
+     * KEEPALIVE reports (ceil(p / 2) clamped to UWB_CFG_SF_MAX); uwb_dl_apply()
+     * sets both from the superframes (p = 2 x sf), uwb_dl_set_p100() overrides
+     * the 100 ms pair with the exact one. */
+    uint16_t moving_p100;
+    uint16_t static_p100;
 };
 
 enum uwb_dl_effect {
@@ -33,6 +40,10 @@ void uwb_dl_init(struct uwb_dl *d);
  * and returns the effect. act_seq is stored whenever action != 0. */
 int uwb_dl_apply(struct uwb_dl *d, const struct uwb_config_set *c,
                  bool alert_active, uint8_t alert_epoch);
+
+/* The exact periods of a TWR CONFIG: -EINVAL (nothing changes) unless
+ * 1 <= m <= s <= 3000; also refreshes the superframe view. */
+int uwb_dl_set_p100(struct uwb_dl *d, uint16_t m, uint16_t s);
 
 /* Superframes between updates: moving_sf if moving, else static_sf. */
 uint16_t uwb_dl_listen_skip(const struct uwb_dl *d, bool moving);

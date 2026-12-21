@@ -27,6 +27,7 @@ target_sources(app PRIVATE
     src/anchor_tab.c
     src/sf_sync.c
     src/dl_rx.c
+    src/resv_due.c
     src/uwb_ss_initiator.c
     src/tag_alert.c
     src/motion.c

@@ -1,4 +1,5 @@
 #include "uwb_net.h"
+#include "resv_due.h"
 #include "uwb_frame_802_15_4z.h"
 #include <stdio.h>
 #include <string.h>
@@ -1246,6 +1247,7 @@ static void test_twr_static_skip_capped(void)
 	uwb_net_reset_tier_params();
 	to_ranging(&c, UWB_TIER_IDLE);
 	c.blink_mode = false;                                 /* TWR cell */
+	c.resv_seek = false; c.dl_listen = false;             /* no reservation to wait for */
 	CHECK(UWB_TWR_STATIC_SKIP_CAP == 5u);
 	CHECK(UWB_NET_PERIOD_IDLE % UWB_TWR_STATIC_SKIP_CAP == 0u);
 	CHECK(uwb_net_effective_skip(&c, UWB_TIER_IDLE) == 5u);
@@ -1490,8 +1492,15 @@ static void test_pinned_survives_abcn_only_sync(void)
             pin_refresh(&cs);
         }
         CHECK(cs.state == UWB_ST_RANGING && cs.pinned);
-        if (!uwb_net_dl_listen_due(&cs))
-            CHECK(uwb_net_effective_skip(&cs, UWB_TIER_IDLE) == UWB_TWR_STATIC_SKIP_CAP);
+        if (!uwb_net_dl_listen_due(&cs)) {
+            /* Plan 5: a reserved tag wakes at its next occurrence, at most
+             * UWB_LISTEN_SKIP_CAP superframes away. */
+            struct twr_resv r; uwb_net_resv(&cs, &r);
+            uint32_t d = resv_next_due(&r, cs.frame_counter,
+                                       resv_ratio(cs.dl.moving_p100, cs.dl.static_p100), false);
+            if (d > UWB_LISTEN_SKIP_CAP) d = UWB_LISTEN_SKIP_CAP;
+            CHECK(uwb_net_effective_skip(&cs, UWB_TIER_IDLE) == d);
+        }
     }
 }
 
@@ -1611,13 +1620,20 @@ static void test_pinned_listens_after_keepalive(void)
         uwb_net_handle(&c, &bi);
     }
     CHECK(!uwb_net_dl_listen_due(&c));
-    CHECK(uwb_net_effective_skip(&c, UWB_TIER_IDLE) == UWB_TWR_STATIC_SKIP_CAP);
+    CHECK(uwb_net_effective_skip(&c, UWB_TIER_IDLE) >= 1u);
 
+    /* Plan 5: a direct seat still seeking its reservation listens too; one that has none to
+     * seek (resv_seek cleared) does not. */
     struct uwb_net_ctx cu; to_ranging(&cu, UWB_TIER_FAST);
     cu.lease_remaining = UWB_NET_LEASE_SF / 2;
     struct uwb_net_event bu = ev_beacon(2, true, 3);
     CHECK(uwb_net_handle(&cu, &bu) & UWB_ACT_SEND_KEEPALIVE);
-    CHECK(!uwb_net_dl_listen_due(&cu));
+    CHECK(cu.resv_seek == uwb_net_dl_listen_due(&cu));
+    struct uwb_net_ctx cn; to_ranging(&cn, UWB_TIER_FAST);
+    cn.resv_seek = false; cn.dl_listen = false;
+    cn.lease_remaining = UWB_NET_LEASE_SF / 2;
+    CHECK(uwb_net_handle(&cn, &bu) & UWB_ACT_SEND_KEEPALIVE);
+    CHECK(!uwb_net_dl_listen_due(&cn));
 }
 
 /* B1: TWR_POS_F_INFO on the first fix after a (re)join, on a change of the
@@ -1801,6 +1817,7 @@ static void test_relay_config_is_refresh(void)
 
     /* Unpinned (relay GRANT never taken): nothing changes. */
     struct uwb_net_ctx u; to_ranging(&u, UWB_TIER_FAST);
+    u.resv_seek = false;
     uint8_t slot0 = u.tx_slot;
     uwb_net_handle(&u, &k);
     CHECK(!u.pin_refresh_seen && u.tx_slot == slot0 && !u.pinned);
@@ -1918,8 +1935,116 @@ static void test_dl_wait_sf(void)
     CHECK(uwb_net_dl_wait_sf(&p) == 0u);
 }
 
+/* ---- plan 5: reservations (cadences) ---- */
+
+static void test_p5_direct_grant_seeks_then_adopts(void)
+{
+    struct uwb_net_ctx c; to_ranging(&c, UWB_TIER_FAST);
+    CHECK(c.resv_seek && !c.pinned && c.dl_listen);          /* waits for its DL GRANT */
+    CHECK(uwb_net_dl_listen_due(&c) && uwb_net_effective_skip(&c, UWB_TIER_FAST) == 1u);
+    /* The gateway's DL GRANT with the real reservation: period 5, phase 2, 10 Hz not used. */
+    struct uwb_net_event g = ev_relay_grant(0x0007, 6, 5, 2, 4504);
+    g.resv_slot_b = 0xFF;
+    uwb_net_handle(&c, &g);
+    CHECK(c.pinned && !c.resv_seek && c.tx_slot == 6 && c.resv_period_sf == 5 && c.resv_phase == 2);
+    CHECK(c.lease_len == 4504 && uwb_net_lease_len(&c) == 4504);
+    /* A relay GRANT for somebody else's short address is ignored. */
+    struct uwb_net_ctx o; to_ranging(&o, UWB_TIER_FAST);
+    struct uwb_net_event og = ev_relay_grant(0x0999, 6, 5, 2, 79);
+    uwb_net_handle(&o, &og);
+    CHECK(!o.pinned && o.resv_seek);
+    /* The window closes at the first beacon past it, without a miss count. */
+    struct uwb_net_ctx w; to_ranging(&w, UWB_TIER_FAST);
+    for (uint32_t fc = 1; fc <= 8; fc++) {
+        struct uwb_net_event b = ev_beacon(fc, true, 3);
+        uwb_net_handle(&w, &b);
+    }
+    CHECK(!w.dl_listen && w.state == UWB_ST_RANGING && !w.pinned);
+}
+
+static void test_p5_schedule_by_reservation(void)
+{
+    struct uwb_net_ctx c; to_pinned_ranging(&c, 4);
+    c.resv_period_sf = 5; c.resv_phase = 2; c.dl_listen = false;
+    c.tier = UWB_TIER_FAST;
+    uwb_dl_set_p100(&c.dl, 10, 20);                           /* ratio 2 */
+    CHECK(resv_ratio(10, 20) == 2);
+    uint32_t sweeps_m = 0, sweeps_s = 0;
+    for (uint32_t fc = 20; fc < 120; fc++) {
+        struct uwb_net_event b = ev_beacon(fc, false, 0);
+        c.lease_remaining = 70;
+        if (uwb_net_handle(&c, &b) & UWB_ACT_RUN_SWEEP) { sweeps_m++; CHECK(fc % 5 == 2); }
+    }
+    CHECK(sweeps_m == 20);                                   /* every occurrence while moving */
+    c.tier = UWB_TIER_IDLE;
+    for (uint32_t fc = 120; fc < 220; fc++) {
+        struct uwb_net_event b = ev_beacon(fc, false, 0);
+        c.lease_remaining = 70;
+        if (uwb_net_handle(&c, &b) & UWB_ACT_RUN_SWEEP) { sweeps_s++; CHECK(fc % 10 == 2); }
+    }
+    CHECK(sweeps_s == 10);                                   /* one in ratio while static */
+}
+
+static void test_p5_skip_wakes_at_next_occurrence(void)
+{
+    struct uwb_net_ctx c; to_pinned_ranging(&c, 4);
+    c.resv_period_sf = 8; c.resv_phase = 3; c.dl_listen = false;
+    uwb_dl_set_p100(&c.dl, 16, 16);
+    c.tier = UWB_TIER_FAST;
+    c.frame_counter = 11;                                     /* next occurrence 19 */
+    CHECK(uwb_net_effective_skip(&c, UWB_TIER_FAST) == 8u);
+    c.frame_counter = 18;
+    CHECK(uwb_net_effective_skip(&c, UWB_TIER_FAST) == 1u);
+    /* A slow reservation still wakes at least every UWB_LISTEN_SKIP_CAP. */
+    c.resv_period_sf = 1500; c.resv_phase = 0; c.frame_counter = 1;
+    uwb_dl_set_p100(&c.dl, 3000, 3000);
+    CHECK(uwb_net_effective_skip(&c, UWB_TIER_IDLE) == UWB_LISTEN_SKIP_CAP);
+}
+
+static void test_p5_second_slot_and_lease_renewal(void)
+{
+    struct uwb_net_ctx c; to_pinned_ranging(&c, 2);
+    c.resv_period_sf = 1; c.resv_slot_b = 7; c.tier = UWB_TIER_FAST;
+    CHECK(uwb_net_second_slot(&c) == 7);
+    c.tier = UWB_TIER_IDLE;
+    CHECK(uwb_net_second_slot(&c) == 0xFF);                   /* STATIC: slot_a only */
+    c.tier = UWB_TIER_FAST; c.resv_slot_b = 2;                /* == slot_a */
+    CHECK(uwb_net_second_slot(&c) == 0xFF);
+    c.resv_slot_b = 0xFF;
+    CHECK(uwb_net_second_slot(&c) == 0xFF);
+    c.resv_slot_b = 12;                                       /* past the CFP */
+    CHECK(uwb_net_second_slot(&c) == 0xFF);
+    c.resv_slot_b = 7; c.resv_period_sf = 2;
+    CHECK(uwb_net_second_slot(&c) == 0xFF);                   /* only the 100 ms cadence has two */
+
+    /* A long lease renews at half of ITS length, not at half of 75. */
+    struct uwb_net_ctx l; to_pinned_ranging(&l, 2);
+    l.lease_len = 4504; l.lease_remaining = 4504; l.resv_period_sf = 1; l.dl_listen = false;
+    struct uwb_net_event b = ev_beacon(20, false, 0);
+    CHECK(!(uwb_net_handle(&l, &b) & UWB_ACT_SEND_KEEPALIVE));
+    l.lease_remaining = 2252;
+    struct uwb_net_event b2 = ev_beacon(21, false, 0);
+    CHECK(uwb_net_handle(&l, &b2) & UWB_ACT_SEND_KEEPALIVE);
+    CHECK(l.lease_remaining == 4504);
+}
+
+static void test_p5_config_adopts_reservation_when_seeking(void)
+{
+    struct uwb_net_ctx c; to_ranging(&c, UWB_TIER_FAST);
+    struct uwb_net_event k; memset(&k, 0, sizeof(k));
+    k.kind = UWB_EV_CONFIG; k.relay_cfg = true; k.resv_slot = 3; k.resv_slot_b = 8;
+    k.resv_period_sf = 1; k.resv_phase = 0;
+    uwb_net_handle(&c, &k);
+    CHECK(c.pinned && !c.resv_seek && c.tx_slot == 3 && c.resv_slot_b == 8);
+}
+
 int main(void)
 {
+    test_p5_direct_grant_seeks_then_adopts();
+    test_p5_schedule_by_reservation();
+    test_p5_skip_wakes_at_next_occurrence();
+    test_p5_second_slot_and_lease_renewal();
+    test_p5_config_adopts_reservation_when_seeking();
     test_relay_grant_confirms_join();
     test_pinned_survives_abcn_only_sync();
     test_pinned_period_phase();

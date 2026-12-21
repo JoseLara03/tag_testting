@@ -191,7 +191,7 @@ static void test_config_to_set(void)
 	CHECK(dl_rx_config_set(&c, &s) == 0 && s.moving_sf == 2 && s.static_sf == 2);
 	c.moving_p = 2; c.static_p = 52;     /* 26 superframes: past UWB_CFG_SF_MAX */
 	s.moving_sf = 77;
-	CHECK(dl_rx_config_set(&c, &s) == -ERANGE && s.moving_sf == 77);
+	CHECK(dl_rx_config_set(&c, &s) == 0 && s.moving_sf == 1 && s.static_sf == 25);   /* clamped, plan 5 */
 	CHECK(dl_rx_config_set(NULL, &s) == -EINVAL);
 }
 

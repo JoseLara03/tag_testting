@@ -5,6 +5,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include "uwb_dl.h"
+#include "twr_frame.h"
 
 /* Lifecycle/config constants (contract v2). */
 /* Lease length, superframes. Raised 50 -> 75 on 2026-08-25 to match the
@@ -314,6 +315,7 @@ struct uwb_net_event {
      * reservation (the gateway only sends one to a live pinned seat). */
     bool     relay_cfg;
     uint8_t  resv_slot;
+    uint8_t  resv_slot_b;     /* plan 5: the 10 Hz second slot, 0xFF none (0 in a zeroed event: none) */
     uint16_t resv_period_sf;
     uint16_t resv_phase;
     /* DISCOVERED / SWEPT */
@@ -434,6 +436,13 @@ struct uwb_net_ctx {
      * tag has no in-band seat-loss detector (the gap clock was the only one);
      * it relies on beacon loss / a rejoin. */
     bool      pinned;
+    /* Plan 5: a TWR seat the gateway granted directly (802.15.4z GRANT) still waits for its
+     * reservation (DL GRANT through the GDL, or a CONFIG): until it arrives the tag follows the
+     * beacon slot map (the gateway fills it from the reservation). Listens for the DL after the
+     * GRANT and after each KEEPALIVE; cleared when pinned or on SCAN. */
+    bool      resv_seek;
+    uint8_t   resv_slot_b;      /* second slot of a 10 Hz reservation, 0xFF = none */
+    uint16_t  lease_len;        /* lease granted (>= 3 x the static period in a TWR cell), 0 = default */
     uint16_t  resv_period_sf;   /* >= 1 */
     uint16_t  resv_phase;
     /* JOINING in a TWR cell: waiting for a relayed GRANT for the JOIN sent in
@@ -538,6 +547,17 @@ _Static_assert(UWB_NET_PERIOD_IDLE % UWB_TWR_STATIC_SKIP_CAP == 0u,
  * superframes). A pinned tag never sees a naming, so its gap clock is held on
  * every beacon and the overdue realign never fires for it. */
 uint16_t uwb_net_effective_skip(const struct uwb_net_ctx *c, uwb_tier_t t);
+
+/* Plan 5: the reservation a pinned tag follows, as the codec struct (slot_a = tx_slot, slot_b,
+ * phase, period_sf). Not meaningful unless c->pinned. */
+void     uwb_net_resv(const struct uwb_net_ctx *c, struct twr_resv *r);
+
+/* Plan 5: the SECOND slot to sweep in this superframe (10 Hz), or 0xFF: a pinned tag with a valid
+ * slot_b that is MOVING (tier FAST). STATIC reuses slot_a only. Pure. */
+uint8_t  uwb_net_second_slot(const struct uwb_net_ctx *c);
+
+/* Lease the tag renews against: the granted lease, else UWB_NET_LEASE_SF. */
+uint16_t uwb_net_lease_len(const struct uwb_net_ctx *c);
 
 /* Motion state -> the tier the runner should actually use. Call once per
  * superframe with the raw INT1-derived motion state and a monotonic ms clock;
