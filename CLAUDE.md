@@ -564,6 +564,8 @@ The RGB LED is **dark in normal operation**; it lights only for the button reado
 
 **Implemented** — see `spec/2026-08-19-tag-calibration-image-design.md` for the full design. A second firmware image, selected by an `EXTRA_CONF_FILE` overlay, in which the tag never opens the receiver on its own and never deep-sleeps the DW3000: it boots idle and does radio work only when a `cal` command tells it to.
 
+**The cal image is EXT PHR since plan 4 (final review M6): calibration against a stock Qorvo SS-TWR responder no longer works.** `cal.conf` does not touch `CONFIG_TAG_UWB_PHR_EXT` (default y, `prj.conf` y), and `config_options` is the only `dwt_configure()` input for both images, so the cal image transmits and receives with the extended PHR (D3). A stock Qorvo example responder runs the standard PHR and cannot hear the tag (nor the tag it). Everything below that says "stock Qorvo responder" (the non-addressed WAVE `cal <mm>` / `cal probe` without an id, `cal listen` against such a peer) is **history**: the only valid calibration is against an ANCLA anchor (same EXT PHR), with the probe sweep `cal probe <id> <total>` + `cal set <total>` (see "2026-12-19: tag antenna delay calibrated against an ANCLA anchor"). Building the cal image with `CONFIG_TAG_UWB_PHR_EXT=n` would bring the stock responder back, but the result is then measured on a PHY the network does not use.
+
 ```powershell
 west build -b nRF52833_tag --pristine -d build_cal -- -DEXTRA_CONF_FILE=cal.conf
 west flash -d build_cal
