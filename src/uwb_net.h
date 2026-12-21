@@ -306,6 +306,13 @@ struct uwb_net_event {
      * with the same short address, it is the gateway's per-KEEPALIVE refresh
      * (UWB_NET_PIN_KA_MISS_MAX) and changes nothing but the reservation. */
     bool     relay_grant;
+    /* CONFIG relayed through the anchors for our short address (final review
+     * I1): kind UWB_EV_CONFIG with relay_cfg set and the reservation below.
+     * The gateway sends a pinned tag EITHER its pending CONFIG OR the GRANT
+     * refresh per KEEPALIVE (the two do not fit one DL block at >= 2 hops),
+     * so for a pinned tag it counts as the refresh when it carries a valid
+     * reservation (the gateway only sends one to a live pinned seat). */
+    bool     relay_cfg;
     uint8_t  resv_slot;
     uint16_t resv_period_sf;
     uint16_t resv_phase;
@@ -488,7 +495,9 @@ bool     uwb_net_cap_tx_due(uint32_t now_ms, uint32_t slot_ms);
 /* A KEEPALIVE the FSM asked for was NOT transmitted (its CAP instant had
  * passed, uwb_net_cap_tx_due()): undo the optimistic renewal so the next beacon
  * asks again, and close a pinned tag's downlink window without counting it as a
- * window with no refresh (the gateway never got a KEEPALIVE to refresh). Pure. */
+ * window with no refresh (the gateway never got a KEEPALIVE to refresh). In a
+ * BLINK cell the unsent KEEPALIVE is also given back to blink_ka_cycles: only
+ * a renewal that went on air counts toward UWB_NET_BLINK_KA_CYCLES_MAX. Pure. */
 void     uwb_net_keepalive_unsent(struct uwb_net_ctx *c);
 
 /* Ruling B1: whether the fix about to be published with the answered anchors

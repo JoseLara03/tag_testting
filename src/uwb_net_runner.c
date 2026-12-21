@@ -1287,9 +1287,14 @@ static void runner_fn(void *p1, void *p2, void *p3)
                 } else if (eff == UWB_DL_EFF_IDENTIFY) {
                     tag_ui_identify(UWB_IDENTIFY_MS);
                 }
-                struct uwb_net_event cev = { .kind = UWB_EV_CONFIG };
-                uwb_net_handle(&ctx, &cev);
             }
+            /* Final review I1: fed whatever the apply said. The gateway sent
+             * it to our live seat, so for a pinned tag (valid reservation) it
+             * is the refresh, pushed instead of the GRANT refresh. */
+            struct uwb_net_event cev;
+
+            dl_rx_config_event(&dlp.c, &cev);
+            uwb_net_handle(&ctx, &cev);
         }
 
         const bool was_pinned = ctx.pinned;

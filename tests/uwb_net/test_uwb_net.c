@@ -1755,6 +1755,84 @@ static void test_pin_refresh_resets_ka_miss(void)
     CHECK(d.pin_ka_miss == 0 && d.state == UWB_ST_DISCOVER);
 }
 
+/* Final review I1: the gateway pushes a pinned tag's pending CONFIG INSTEAD of
+ * the GRANT refresh, so a relayed CONFIG for our address with a valid
+ * reservation counts as the refresh (and the reservation is followed). One
+ * without a reservation, a direct CONFIG, or one while unpinned does not. */
+static void test_relay_config_is_refresh(void)
+{
+    struct uwb_net_ctx c; to_pinned_ranging(&c, 9);
+    uint32_t fc = 11;
+
+    ka_window(&c, &fc, false);
+    ka_window(&c, &fc, false);
+    CHECK(c.pin_ka_miss == 2);
+    /* Third window: only a relayed CONFIG arrives, no GRANT refresh. */
+    c.lease_remaining = UWB_NET_LEASE_SF / 2;
+    struct uwb_net_event b = ev_beacon(fc++, false, 0);
+    CHECK(uwb_net_handle(&c, &b) & UWB_ACT_SEND_KEEPALIVE);
+    struct uwb_net_event k; memset(&k, 0, sizeof(k));
+    k.kind = UWB_EV_CONFIG; k.relay_cfg = true;
+    k.resv_slot = 9; k.resv_period_sf = 1; k.resv_phase = 0;
+    CHECK(uwb_net_handle(&c, &k) == UWB_ACT_NONE);
+    CHECK(c.pin_refresh_seen && c.pin_ka_miss == 0);
+    for (uint32_t i = 0; i < UWB_NET_RELAY_GRANT_WAIT_SF + 1u; i++) {
+        c.lease_remaining = UWB_NET_LEASE_SF;
+        struct uwb_net_event bi = ev_beacon(fc++, false, 0);
+        CHECK((uwb_net_handle(&c, &bi) & UWB_ACT_SEND_JOIN) == 0u);
+    }
+    CHECK(c.pinned && c.pin_ka_miss == 0 && c.state == UWB_ST_RANGING);
+
+    /* It follows the reservation, like the GRANT refresh. */
+    k.resv_slot = 4;
+    uwb_net_handle(&c, &k);
+    CHECK(c.tx_slot == 4);
+
+    /* No reservation (the gateway has no pin for us), or a direct CONFIG:
+     * not a refresh. */
+    struct uwb_net_ctx o; to_pinned_ranging(&o, 9);
+    struct uwb_net_event kn = k; kn.resv_slot = 0xFF; kn.resv_period_sf = 0;
+    uwb_net_handle(&o, &kn);
+    CHECK(!o.pin_refresh_seen && o.tx_slot == 9);
+    struct uwb_net_event kd; memset(&kd, 0, sizeof(kd)); kd.kind = UWB_EV_CONFIG;
+    kd.resv_slot = 4; kd.resv_period_sf = 1;
+    uwb_net_handle(&o, &kd);
+    CHECK(!o.pin_refresh_seen && o.tx_slot == 9);
+
+    /* Unpinned (relay GRANT never taken): nothing changes. */
+    struct uwb_net_ctx u; to_ranging(&u, UWB_TIER_FAST);
+    uint8_t slot0 = u.tx_slot;
+    uwb_net_handle(&u, &k);
+    CHECK(!u.pin_refresh_seen && u.tx_slot == slot0 && !u.pinned);
+}
+
+/* Final review (T13): a BLINK-cell KEEPALIVE that the CAP skipped (-ETIME,
+ * uwb_net_keepalive_unsent()) never went on air, so it must not count toward
+ * UWB_NET_BLINK_KA_CYCLES_MAX: any number of skipped ones never forces a
+ * rejoin, and a sent one still counts. */
+static void test_blink_skipped_ka_not_counted(void)
+{
+    struct uwb_net_ctx c;
+    to_ranging(&c, UWB_TIER_FAST);
+    c.blink_mode = true;
+    uint32_t fc = 0;
+
+    for (unsigned i = 0; i < 3u * UWB_NET_BLINK_KA_CYCLES_MAX; i++) {
+        fc += (UWB_NET_LEASE_SF / 2u) + 1u;
+        struct uwb_net_event ev = ev_beacon(fc, false, 0);
+        uint32_t act = uwb_net_handle(&c, &ev);
+        CHECK(!(act & UWB_ACT_TO_SCAN));
+        CHECK(act & UWB_ACT_SEND_KEEPALIVE);
+        uwb_net_keepalive_unsent(&c);        /* CAP instant passed */
+        CHECK(c.blink_ka_cycles == 0);
+    }
+    CHECK(c.state == UWB_ST_RANGING);
+    fc += (UWB_NET_LEASE_SF / 2u) + 1u;
+    struct uwb_net_event ev = ev_beacon(fc, false, 0);
+    CHECK(uwb_net_handle(&c, &ev) & UWB_ACT_SEND_KEEPALIVE);
+    CHECK(c.blink_ka_cycles == 1);           /* sent: counted */
+}
+
 static void test_direct_grant_clears_ka_miss(void)
 {
     struct uwb_net_ctx c; to_pinned_ranging(&c, 9);
@@ -1852,6 +1930,8 @@ int main(void)
     test_pos_info_due();
     test_pin_ka_miss_drops_pin();
     test_pin_refresh_resets_ka_miss();
+    test_relay_config_is_refresh();
+    test_blink_skipped_ka_not_counted();
     test_direct_grant_clears_ka_miss();
     test_dl_wait_sf();
     test_cap_tx_due();

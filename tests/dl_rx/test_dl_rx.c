@@ -195,6 +195,25 @@ static void test_config_to_set(void)
 	CHECK(dl_rx_config_set(NULL, &s) == -EINVAL);
 }
 
+/* Final review I1: a relayed CONFIG becomes UWB_EV_CONFIG with relay_cfg and
+ * the reservation it carries (the pinned tag's refresh). */
+static void test_config_to_event(void)
+{
+	struct twr_dl_config c;
+	struct uwb_net_event ev;
+
+	memset(&c, 0, sizeof c);
+	c.moving_p = 2; c.static_p = 50; c.act_seq = 3;
+	c.r.slot_a = 6; c.r.slot_b = 0xFF; c.r.phase = 0; c.r.period_sf = 1;
+	memset(&ev, 0x5A, sizeof ev);
+	dl_rx_config_event(&c, &ev);
+	CHECK(ev.kind == UWB_EV_CONFIG && ev.relay_cfg && !ev.relay_grant);
+	CHECK(ev.resv_slot == 6 && ev.resv_period_sf == 1 && ev.resv_phase == 0);
+	CHECK(ev.g_short_addr == 0 && !ev.alert_pending);
+	dl_rx_config_event(NULL, &ev);   /* no crash, untouched */
+	CHECK(ev.resv_slot == 6);
+}
+
 int main(void)
 {
 	test_grant_only_mine();
@@ -206,6 +225,7 @@ int main(void)
 	test_bad_payload_skipped();
 	test_grant_to_event();
 	test_config_to_set();
+	test_config_to_event();
 	if (g_fail) {
 		printf("dl_rx: %d FAILED\n", g_fail);
 		return 1;

@@ -294,6 +294,9 @@ void uwb_net_keepalive_unsent(struct uwb_net_ctx *c)
         return;
     }
     c->lease_remaining = 0;          /* the next beacon sends it */
+    if (c->blink_mode && c->blink_ka_cycles > 0u) {
+        c->blink_ka_cycles--;        /* not on air: not an unconfirmed renewal */
+    }
     if (c->pinned && c->dl_listen && !c->pin_refresh_seen) {
         c->dl_listen = false;        /* nothing to listen for, nothing to count */
     }
@@ -444,6 +447,18 @@ static uint32_t uwb_net_handle_core(struct uwb_net_ctx *c, const struct uwb_net_
      * KEEPALIVE otherwise lacks: restart the forced-rejoin count. */
     if (ev->kind == UWB_EV_CONFIG) {
         c->blink_ka_cycles = 0;
+        /* Final review I1: a relayed CONFIG for a pinned tag is its refresh
+         * (the gateway pushes it INSTEAD of the GRANT refresh); same rules
+         * as the GRANT refresh below, reservation followed. */
+        if (ev->relay_cfg && c->pinned && !c->blink_mode &&
+            (c->state == UWB_ST_DISCOVER || c->state == UWB_ST_RANGING) &&
+            ev->resv_slot < UWB_FRAME_N_CFP && ev->resv_period_sf != 0u) {
+            c->tx_slot          = ev->resv_slot;
+            c->resv_period_sf   = ev->resv_period_sf;
+            c->resv_phase       = ev->resv_phase;
+            c->pin_refresh_seen = true;
+            c->pin_ka_miss      = 0;
+        }
         return UWB_ACT_NONE;
     }
 

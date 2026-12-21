@@ -43,6 +43,12 @@ int dl_rx_scan(const uint8_t *dl, uint8_t dl_len, const uint8_t my_eui[8], uint1
  * period_sf, phase). Everything else zero (no tier, no seat id: R13). */
 void dl_rx_grant_event(const struct twr_dl_grant *g, struct uwb_net_event *ev);
 
+/* The FSM event for a relayed CONFIG addressed to us (final review I1):
+ * UWB_EV_CONFIG with relay_cfg set and the reservation it carries (slot_a,
+ * period_sf, phase): for a pinned tag it is the gateway's refresh. Everything
+ * else zero. */
+void dl_rx_config_event(const struct twr_dl_config *c, struct uwb_net_event *ev);
+
 /* A relayed CONFIG (periods in 100 ms units, D10) as the uwb_dl input:
  * superframes = ceil(p / 2) (a superframe is ~200 ms); action / arg / act_seq
  * copied, flags 0. -EINVAL for NULL, -ERANGE when a period is past

@@ -75,6 +75,19 @@ void dl_rx_grant_event(const struct twr_dl_grant *g, struct uwb_net_event *ev)
 	ev->resv_phase     = g->r.phase;
 }
 
+void dl_rx_config_event(const struct twr_dl_config *c, struct uwb_net_event *ev)
+{
+	if (c == NULL || ev == NULL) {
+		return;
+	}
+	memset(ev, 0, sizeof(*ev));
+	ev->kind           = UWB_EV_CONFIG;
+	ev->relay_cfg      = true;
+	ev->resv_slot      = c->r.slot_a;
+	ev->resv_period_sf = c->r.period_sf;
+	ev->resv_phase     = c->r.phase;
+}
+
 int dl_rx_config_set(const struct twr_dl_config *c, struct uwb_config_set *out)
 {
 	if (c == NULL || out == NULL) {
