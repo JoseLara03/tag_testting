@@ -54,5 +54,8 @@ void dl_rx_config_event(const struct twr_dl_config *c, struct uwb_net_event *ev)
  * copied, flags 0. -EINVAL for NULL, -ERANGE when a period is past
  * UWB_CFG_SF_MAX superframes (out untouched); uwb_dl_apply() checks the rest. */
 int dl_rx_config_set(const struct twr_dl_config *c, struct uwb_config_set *out);
+/* Plan 5: the exact periods of a relayed CONFIG (100 ms units) for uwb_dl_set_p100(). Same
+ * validity rule as the codec (1 <= m <= s <= 3000): -EINVAL otherwise. */
+int dl_rx_config_p100(const struct twr_dl_config *c, uint16_t *m100, uint16_t *s100);
 
 #endif /* DL_RX_H */

@@ -6,6 +6,23 @@ void uwb_dl_init(struct uwb_dl *d)
     d->moving_sf = 1;
     d->static_sf = 25;
     d->act_seq = 0;
+    d->moving_p100 = 2;
+    d->static_p100 = 50;
+}
+
+int uwb_dl_set_p100(struct uwb_dl *d, uint16_t m, uint16_t s)
+{
+    if (m < 1u || m > s || s > 3000u) {
+        return -EINVAL;
+    }
+    uint32_t ms = ((uint32_t)m + 1u) / 2u;
+    uint32_t ss = ((uint32_t)s + 1u) / 2u;
+
+    d->moving_p100 = m;
+    d->static_p100 = s;
+    d->moving_sf = (uint8_t)(ms > UWB_CFG_SF_MAX ? UWB_CFG_SF_MAX : ms);
+    d->static_sf = (uint8_t)(ss > UWB_CFG_SF_MAX ? UWB_CFG_SF_MAX : ss);
+    return 0;
 }
 
 int uwb_dl_apply(struct uwb_dl *d, const struct uwb_config_set *c,
@@ -17,6 +34,8 @@ int uwb_dl_apply(struct uwb_dl *d, const struct uwb_config_set *c,
     }
     d->moving_sf = c->moving_sf;
     d->static_sf = c->static_sf;
+    d->moving_p100 = (uint16_t)(2u * c->moving_sf);
+    d->static_p100 = (uint16_t)(2u * c->static_sf);
 
     int eff = UWB_DL_EFF_NONE;
     if (c->action != UWB_CFG_ACT_NONE) {

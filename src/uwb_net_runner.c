@@ -1275,6 +1275,14 @@ static void runner_fn(void *p1, void *p2, void *p3)
             if (dl_rx_config_set(&dlp.c, &cs) == 0) {
                 eff = uwb_dl_apply(&ctx.dl, &cs, tag_alert_active(),
                                    tag_alert_epoch());
+                /* Plan 5: the exact 100 ms periods (the superframe pair the
+                 * apply took is only their clamped view); the reservation's
+                 * STATIC ratio comes from them. */
+                uint16_t m100, s100;
+
+                if (eff >= 0 && dl_rx_config_p100(&dlp.c, &m100, &s100) == 0) {
+                    (void)uwb_dl_set_p100(&ctx.dl, m100, s100);
+                }
             }
             if (eff < 0) {
                 rdl_bad_cnt++;
@@ -1625,12 +1633,20 @@ static void runner_fn(void *p1, void *p2, void *p3)
                  * slot from the GRANT, kept by take_schedule(), and sf0_ms is
                  * the superframe start whether the sync came from the beacon
                  * or an ABCN. */
+                /* Plan 5: a 10 Hz reservation holds a second slot of this
+                 * superframe (slot_b, half a region later): one sweep per slot.
+                 * Decided before the first sweep, whose SWEPT event may move
+                 * the FSM. */
+                const uint8_t slot2 = uwb_net_second_slot(&ctx);
+                const uint8_t slot1 = ctx.tx_slot;
+
+                for (uint8_t pass = 0; pass < (slot2 != 0xFFu ? 2u : 1u); pass++) {
                 uint32_t slot_start = sf0_ms
                     + T_CFP_START_MS
                     /* tx_slot, NOT seat_id. This is a TDMA slot offset, and
-                     * seat ids run to GW_MAX_SEATS (128) -- using one here
+                     * seat ids run to GW_MAX_SEATS (300) -- using one here
                      * would place the poll far outside the superframe. */
-                    + (uint32_t)ctx.tx_slot * (T_SLOT_MS + T_GUARD_MS);
+                    + (uint32_t)(pass == 0u ? slot1 : slot2) * (T_SLOT_MS + T_GUARD_MS);
 
                 /* Strict: this is the tag's TDMA slot boundary. Returning
                  * early would put the poll outside the slot and straight into
@@ -1769,6 +1785,7 @@ static void runner_fn(void *p1, void *p2, void *p3)
                     .n_anchors = (uint8_t)(n > 0 ? n : 0),
                 };
                 uwb_net_handle(&ctx, &sev);
+                }   /* pass: one sweep per reserved slot */
             }
         }
 
